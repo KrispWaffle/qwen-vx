@@ -1,0 +1,88 @@
+// Generates tokens of the tiny Qwen3.5 model (`make_tiny_model.py --qwen35`) on the GPU with
+// `src/main.vx`, and compares them with `reference.py`. The tokens must be equal, and each logit
+// within the tolerance of the reference:
+// - the bf16 file, with the bf16 kernels of the experts
+// - the Q4_0 file with a 6-bit lm_head, with the Q4_0 kernels
+// - the bf16 and the Q4_0 files after a prompt of 2,100 tokens. So the prompt runs in 2 chunks
+//   (the state of each layer goes from one chunk to the next), and the full attention layer goes
+//   past position 2,048, where its blocks take 64 SIMD groups for each head in place of 32.
+// - the Q4_0 file with --draft 7, against the same file without it: the lines of the steps must be
+//   the same, logits too. The prompt repeats its first 10 tokens at its end, and the model gives
+//   109 and 99 after it, as it did after their first copy. So the last 12 tokens match, and a round
+//   of 4 draft tokens runs (`draft_length35`).
+// - the Q4_0 file with --prompt-runs 3: a time for each run of the prompt, and the lines of the
+//   steps of the file without it.
+// - the Q4_0 file with the MTP layer (`--mtp`) with --mtp 3, against the file without the MTP
+//   layer and without --mtp: the lines of the steps must be the same, logits too. The prompt has
+//   2,100 tokens, so the rows of the MTP layer for the prompt run in 2 chunks. The MTP layer of
+//   the tiny model has random weights, so its drafts are not those of the model.
+// - the same with --mtp 3,5,0: the second length of drafts (5) from a kept share of 0%, so each
+//   round drafts 5 tokens and checks 6 positions.
+// - the Q4_0 file with the MTP layer with --mtp 3 --draft 7,2, after the prompt of the --draft
+//   test: a round drafts 7 tokens from the context, the other rounds draft from the MTP layer, and
+//   the steps are those of the file without the MTP layer and without drafts.
+//
+// The products of a chunk round each Q4_0 weight, (code - 8) times its scale, to f16, as for the
+// Qwen3 models. So the Q4_0 files get 0.003, as in tests/prefill.vx, and the bf16 files 0.001.
+//
+// The tiny model has the head sizes of Qwen3.6-35B-A3B (DeltaNet heads of 128, attention heads of
+// 256 with RoPE on 64), so it runs the kernels of the real model.
+//
+// RUN: python3 %S/../scripts/make_tiny_model.py --qwen35 %t.vxw > /dev/null
+// RUN: python3 %S/../scripts/reference.py %t.vxw --tokens 1,2,3,4 --steps 16 > %t.reference
+// RUN: vxc %S/../src/main.vx --package qwen=%S/../src --host default --machine $VX_FLEET/m4-uma.vx -- %t.vxw --tokens 1,2,3,4 --steps 16 > %t.vx
+// RUN: python3 %S/../scripts/compare.py %t.reference %t.vx --tolerance 0.001 | FileCheck %s
+// RUN: python3 %S/../scripts/make_tiny_model.py --qwen35 --q4 --q6-lm-head %t-q4.vxw > /dev/null
+// RUN: python3 %S/../scripts/reference.py %t-q4.vxw --tokens 1,2,3,4 --steps 16 > %t-q4.reference
+// RUN: vxc %S/../src/main.vx --package qwen=%S/../src --host default --machine $VX_FLEET/m4-uma.vx -- %t-q4.vxw --tokens 1,2,3,4 --steps 16 > %t-q4.vx
+// RUN: python3 %S/../scripts/compare.py %t-q4.reference %t-q4.vx --tolerance 0.003 | FileCheck %s --check-prefix=Q4
+// RUN: python3 -c "print(','.join(str(i * 37 % 256) for i in range(2100)))" > %t-long.ids
+// RUN: python3 %S/../scripts/make_tiny_model.py --qwen35 --max-positions 2200 %t-long-bf16.vxw > /dev/null
+// RUN: python3 %S/../scripts/reference.py %t-long-bf16.vxw --tokens $(cat %t-long.ids) --steps 8 > %t-long-bf16.reference
+// RUN: vxc %S/../src/main.vx --package qwen=%S/../src --host default --machine $VX_FLEET/m4-uma.vx -- %t-long-bf16.vxw --tokens $(cat %t-long.ids) --steps 8 > %t-long-bf16.vx
+// RUN: python3 %S/../scripts/compare.py %t-long-bf16.reference %t-long-bf16.vx --tolerance 0.001 | FileCheck %s --check-prefix=LONG-BF16
+// RUN: python3 %S/../scripts/make_tiny_model.py --qwen35 --q4 --q6-lm-head --max-positions 2200 %t-long.vxw > /dev/null
+// RUN: python3 %S/../scripts/reference.py %t-long.vxw --tokens $(cat %t-long.ids) --steps 8 > %t-long.reference
+// RUN: vxc %S/../src/main.vx --package qwen=%S/../src --host default --machine $VX_FLEET/m4-uma.vx -- %t-long.vxw --tokens $(cat %t-long.ids) --steps 8 > %t-long.vx
+// RUN: python3 %S/../scripts/compare.py %t-long.reference %t-long.vx --tolerance 0.003 | FileCheck %s --check-prefix=LONG
+// RUN: vxc %S/../src/main.vx --package qwen=%S/../src --host default --machine $VX_FLEET/m4-uma.vx -- %t-q4.vxw --tokens 31,41,59,26,53,58,97,93,23,84,109,99,62,64,33,83,27,31,41,59,26,53,58,97,93,23,84 --steps 32 > %t-plain.vx
+// RUN: vxc %S/../src/main.vx --package qwen=%S/../src --host default --machine $VX_FLEET/m4-uma.vx -- %t-q4.vxw --tokens 31,41,59,26,53,58,97,93,23,84,109,99,62,64,33,83,27,31,41,59,26,53,58,97,93,23,84 --steps 32 --draft 7 > %t-draft.vx
+// RUN: grep step= %t-plain.vx > %t-plain.steps
+// RUN: grep step= %t-draft.vx > %t-draft.steps
+// RUN: diff %t-plain.steps %t-draft.steps
+// RUN: grep -c step= %t-draft.steps | FileCheck %s --check-prefix=STEPS
+// RUN: grep rounds= %t-draft.vx | FileCheck %s --check-prefix=DRAFT
+// RUN: vxc %S/../src/main.vx --package qwen=%S/../src --host default --machine $VX_FLEET/m4-uma.vx -- %t-q4.vxw --tokens 1,2,3,4 --steps 16 --prompt-runs 3 > %t-runs.vx
+// RUN: grep step= %t-q4.vx > %t-q4.steps
+// RUN: grep step= %t-runs.vx > %t-runs.steps
+// RUN: diff %t-q4.steps %t-runs.steps
+// RUN: grep -c "time prompt_ms=" %t-runs.vx | FileCheck %s --check-prefix=RUNS
+// RUN: python3 %S/../scripts/make_tiny_model.py --qwen35 --mtp --q4 --q6-lm-head --max-positions 2200 %t-mtp.vxw > /dev/null
+// RUN: vxc %S/../src/main.vx --package qwen=%S/../src --host default --machine $VX_FLEET/m4-uma.vx -- %t-long.vxw --tokens $(cat %t-long.ids) --steps 24 > %t-long24.vx
+// RUN: vxc %S/../src/main.vx --package qwen=%S/../src --host default --machine $VX_FLEET/m4-uma.vx -- %t-mtp.vxw --tokens $(cat %t-long.ids) --steps 24 --mtp 3 > %t-mtp.vx
+// RUN: grep step= %t-long24.vx > %t-long24.steps
+// RUN: grep step= %t-mtp.vx > %t-mtp.steps
+// RUN: diff %t-long24.steps %t-mtp.steps
+// RUN: grep -c step= %t-mtp.steps | FileCheck %s --check-prefix=MTP-STEPS
+// RUN: grep rounds= %t-mtp.vx | FileCheck %s --check-prefix=MTP
+// RUN: vxc %S/../src/main.vx --package qwen=%S/../src --host default --machine $VX_FLEET/m4-uma.vx -- %t-mtp.vxw --tokens $(cat %t-long.ids) --steps 24 --mtp 3,5,0 > %t-mtp5.vx
+// RUN: grep step= %t-mtp5.vx > %t-mtp5.steps
+// RUN: diff %t-long24.steps %t-mtp5.steps
+// RUN: grep rounds= %t-mtp5.vx | FileCheck %s --check-prefix=MTP
+// RUN: vxc %S/../src/main.vx --package qwen=%S/../src --host default --machine $VX_FLEET/m4-uma.vx -- %t-long.vxw --tokens 31,41,59,26,53,58,97,93,23,84,109,99,62,64,33,83,27,31,41,59,26,53,58,97,93,23,84 --steps 32 > %t-long-plain.vx
+// RUN: vxc %S/../src/main.vx --package qwen=%S/../src --host default --machine $VX_FLEET/m4-uma.vx -- %t-mtp.vxw --tokens 31,41,59,26,53,58,97,93,23,84,109,99,62,64,33,83,27,31,41,59,26,53,58,97,93,23,84 --steps 32 --mtp 3 --draft 7,2 > %t-mtp-context.vx
+// RUN: grep step= %t-long-plain.vx > %t-long-plain.steps
+// RUN: grep step= %t-mtp-context.vx > %t-mtp-context.steps
+// RUN: diff %t-long-plain.steps %t-mtp-context.steps
+// RUN: grep context_drafts: %t-mtp-context.vx | FileCheck %s --check-prefix=MTP-CONTEXT
+//
+// CHECK: 16 steps, same tokens, logits within 0.001
+// Q4: 16 steps, same tokens, logits within 0.003
+// LONG-BF16: 8 steps, same tokens, logits within 0.001
+// LONG: 8 steps, same tokens, logits within 0.003
+// STEPS: {{^}}32{{$}}
+// DRAFT: rounds=1 drafted=4 accepted=0;
+// RUNS: {{^}}3{{$}}
+// MTP-STEPS: {{^}}24{{$}}
+// MTP: rounds={{[0-9]+}} drafted={{[0-9]+}} accepted={{[0-9]+}};
+// MTP-CONTEXT: context_drafts: rounds=1 drafted=7 kept=0;

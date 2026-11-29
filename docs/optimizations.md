@@ -317,6 +317,136 @@ more than plain steps; with them, nothing (write prompts, two runs of each in tu
 
 The text is the same as without drafts in all 24 pairs of these runs.
 
+### 15. Expert launches in an order that overlaps (#34)
+
+**Problem.** A GPU trace of a generated token (Metal System Trace with the GPU counters, 512
+positions) shows the GPU idle for about 3.4 ms of a 22.8 ms token, mostly between a kernel and the
+kernel that reads its output. The concurrent encoder of Vx puts a barrier only where a launch
+reads what an earlier launch wrote, so launches that do not depend on each other can run at the
+same time. But in a layer of experts, each launch read the output of the one just before it.
+
+**Change.** `add_experts_shared` now starts the SwiGLU of the shared expert first, which needs only
+`xn`. So it runs with the router; the gate of the shared expert runs with top-k; and the down
+product of the shared expert runs with the SwiGLU of the chosen experts. The shared expert is now
+added to `x` before the chosen experts. The rounds of `--draft` use the same order, so they still
+give the same bits as one position.
+
+**Result.** 22.36 to 22.22 ms a token at 512 positions, faster in 4 of 4 interleaved runs.
+
+### 16. Drafts from the MTP layer of Qwen3.6 (#109)
+
+**Problem.** Drafts from the context (entry 14) help only when the output repeats text of the
+prompt. Qwen3.6-35B-A3B has one more layer for drafts, the MTP layer (multi-token prediction). It
+takes h of the model at position p (after `final_norm`) and the token at position p + 1, and gives
+logits for position p + 2. llama.cpp uses this layer for its drafts.
+
+**Change.**
+
+- `convert.py` writes the MTP layer at the end of the weight file. The other tensors keep their
+  order and bytes. The config integer `mtp_layers` takes slot 25 of the version 2 header, so an
+  older file reads 0 and loads as before.
+- `src/mtp35.vx` runs the MTP layer: a layer with full attention and its own KV cache. The prompt
+  fills the rows of the MTP layer one chunk at a time, after each chunk of the model.
+- `--mtp K` drafts with this layer, one MTP row for each draft token, and checks the drafts with
+  the rounds of entry 14. So the text is the same as without drafts.
+- A draft scores only the tokens with ids below 65,536 (`--mtp-vocab N`), a quarter of the rows of
+  `lm_head`.
+- A round drafts K tokens while a running mean of the kept drafts is at least 0.85, and 1 token
+  otherwise.
+- After a round, the rows of the kept tokens run again with the true h of the model. These rows,
+  and the row of the first draft of the next round, have all their inputs after the round, so
+  `mtp35_rows` runs them in one pass with the kernels of the round.
+- With `--mtp K,L`, a round drafts L tokens while the running mean of the kept drafts is at least
+  0.95, and K tokens while it is at least 0.85. Long drafts pay in edits, where almost all drafts
+  are kept.
+
+**Result.** In the run of 2026-11-25 ([`docs/benchmarks/2026-11-25-qwen36-m4-mtp/`](benchmarks/2026-11-25-qwen36-m4-mtp/README.md)), on the 12
+held-out prompts, `--mtp 3,5` took 14.74 ms a generated token against 22.31 ms without drafts
+(1.51×, faster on 12 of 12 prompts, 1.30× to 1.82×). It kept 84% of its drafts, 1.84 tokens for
+each check, and gave the text without drafts in 36 of 36 runs. Against llama.cpp with its MTP
+drafts (3 tokens, 17.10 ms), it is 1.16× (faster on 12 of 12 prompts). The run has entries 17 to 19
+too.
+
+### 17. The attention and the lm_head of a round, for all positions at once (#110)
+
+**Problem.** With the MTP drafts of entry 16, a round of Qwen3.6 has 2 to 4 positions. Two parts
+of a round did more work for each position than they must:
+
+- Each full attention layer ran 5 kernels for each position of the round.
+- `matvec_q6_rows` does 2 vectors in each block, so the 6-bit `lm_head` of 3 or 4 positions read
+  each weight twice.
+
+**Change.**
+
+- The full attention layers of a round run 3 kernels for all n positions:
+  `pf_gated_norm_rope_and_store` (the kernel of the prompt chunks) stores the k and v rows of all
+  positions, and `gated_attention_parts_rows` and `gated_attention_merge_rows` do the attention of
+  each position over the rows up to its own position. Each position computes its own number of
+  parts, as `gated_attention` does, so a round can cross position 2048.
+- `matvec_q6_rows4` does 4 vectors in each block, and runs for rounds of 3 or more positions. To
+  keep 16 values of x for each vector, and not 32, a lane keeps only x scaled for the low bits, and
+  multiplies the high bits of weight t by 16 * 4^-t over that scale. Both factors are powers of 2,
+  so each product and each step of each sum is that of `matvec_q6`.
+
+Each position keeps the bits of a plain step (`tests/round35.vx`, `tests/round.vx`).
+
+**Result.** The run of 2026-11-25 ([`docs/benchmarks/2026-11-25-qwen36-m4-mtp/`](benchmarks/2026-11-25-qwen36-m4-mtp/README.md)) measures this change
+only together with entries 16, 18 and 19 (entry 16 has the numbers).
+
+### 18. The lm_head of a round: only the rows that can be the greedy token (#111)
+
+**Problem.** A round needs only the greedy token of each position and its logit. But it computed
+all 248,320 logits of each position exactly, and the arithmetic of the 6-bit weights grows with
+the number of positions. A profile by subtraction of a round cannot show the `lm_head`, because
+without it nothing waits for the round. A separate bench showed the arithmetic, not the bytes, as
+the limit of `matvec_q6_rows4` at 4 positions and more.
+
+**Change.** For 2 or more positions, `run_round35` runs three kernels (`src/q6.vx`):
+
+- `lm_rough_q6` computes rough logits a for up to 8 positions at once, with f16 weights and inputs
+  on the simdgroup matrices.
+- `lm_pick_threshold` finds, for each position, M = the largest a - B over the rows. B is a bound
+  of |a - e|, where e is the exact logit. It comes from the norms of x and of the rows of
+  `lm_head`, and `src/q6.vx` gives each of its terms. `lm_q6_norms` computes the norms of the rows
+  in the first round.
+- `matvec_q6_rows4_pick` computes the exact logit of each row that does not have a + B < M, bit for
+  bit as `matvec_q6` does. The other rows get the lowest f32, and cannot be the greedy token. A
+  block with no such row reads no weights.
+
+The true error is about 3% of B. In the rounds of a bench on the real model, at most 3 of the
+248,320 rows of a position needed the exact logit. The greedy tokens and their logits are those
+of the plain steps (`tests/round35.vx`). Only the other logits of a round change, and the app does
+not read them.
+
+**Result.** The run of 2026-11-25 ([`docs/benchmarks/2026-11-25-qwen36-m4-mtp/`](benchmarks/2026-11-25-qwen36-m4-mtp/README.md)) measures this change
+only together with entries 16, 17 and 19 (entry 16 has the numbers).
+
+### 19. Drafts from the context in the rounds of the MTP drafts (#113)
+
+**Problem.** In an edit, the output repeats long parts of the prompt. The drafts from the context
+(entry 14) then give long rounds whose drafts are all kept. The MTP drafts (entry 16) give at most
+L tokens in a round. But `--draft` and `--mtp` could not run together.
+
+**Change.**
+
+- With `--mtp` and `--draft D`, each round first finds the longest match in the context, as
+  `generate_with_drafts35` does. When the match has at least 16 tokens, the round drafts up to D
+  tokens of the context after the match. Otherwise it drafts from the MTP layer as before.
+- `--draft D,M` sets the shortest match to M. On the tuning prompts, matches of 12 to 15 tokens
+  often gave drafts that the round did not keep, and such a round costs more than the MTP round
+  that it replaces. So the default is 16, the longest match that `longest_match` finds.
+- Only the MTP rounds change the running mean of the kept MTP drafts.
+- The MTP rows of the kept tokens still run after each round, so the next MTP draft is ready.
+
+The text is the same as without drafts (`tests/generate_qwen35.vx`).
+
+**Result.** In the run of 2026-11-25 ([`docs/benchmarks/2026-11-25-qwen36-m4-mtp/`](benchmarks/2026-11-25-qwen36-m4-mtp/README.md)),
+`--mtp 3,5 --draft 11` took 10.62 ms a generated token on the edit prompts, against 12.94 ms for
+`--mtp 3,5` (1.22×). On the other kinds, the two differ by 1% or less (0.99× to 1.01×). Over the 12
+held-out prompts, it is 1.05× `--mtp 3,5` (faster on 6 of 12, 0.99× to 1.29×), 1.59× the app
+without drafts, and 1.22× llama.cpp with its MTP drafts (14.04 against 17.10 ms, faster on 12 of
+12 prompts).
+
 ## What did not help
 
 - **Other tile shapes for the Q4_0 products of a chunk, in Vx v0.0.4** (#19). Tiles of 32 tokens,
@@ -340,9 +470,18 @@ The text is the same as without drafts in all 24 pairs of these runs.
     round kernels of Vx main and drafts only when they pay, edits are 1.84 times as fast (entry
     14). A draft model may still pay on a Mac with matrix units, or for a model where a token
     costs more.
+- **The norm before the experts merged into the router and the SwiGLUs** (#34). Each block found
+  the scale of the norm from all of `x`, then read `x` times the scale. This removed 40 launches
+  from a token, but only 6 of its 417 barriers: the router and the SwiGLUs must still wait for the
+  product that writes `x`. With each block reading all of `x` again, the token was about 0.55 ms
+  slower (4 of 4 interleaved runs). So the idle gaps between small kernels are waits for data,
+  not the cost of a launch. Only work that does not depend on the kernel before it fills a gap.
 - **Weights decoded once into registers for several tokens.** In Vx v0.0.4 these kernels were
   slower than the kernels that decode each weight with masks for each token. Their 64 to 128
   floats a lane likely leave the registers.
+- **The router of a round with 4 positions in each block.** A bf16 kernel for the router of 4
+  positions, as `matvec_q6_rows4` does for `lm_head`, was no faster than the router of each
+  position in turn. The router of a round is not limited by the reads of its weights.
 
 ## Open work
 
@@ -351,9 +490,10 @@ The text is the same as without drafts in all 24 pairs of these runs.
 - **The start of a session** (#27): the load of the weights takes about 10.5 s since entry 11. The
   compile of the program at -O0 is the next part to measure.
 - **Small kernels** (#34): the 336 kernels of a token other than the products (7 in each layer)
-  take about 2.5 ms for about 0.7 ms of bytes. Each one reads what the kernel before it wrote, so
-  running kernels at the same time does not help; fewer kernels do. Merge the norms into the
-  products after them, and the router into top-k.
+  take about 2.5 ms for about 0.7 ms of bytes. Each one reads what the kernel before it wrote.
+  Fewer launches alone do not help (see "What did not help"); work that runs at the same time
+  does (entry 15). A next step: the product that writes `x` also writes the sum of squares of each
+  block, so the kernels after it need not read all of `x` for the norm.
 - **Fewer bytes for a token** (#33): lm_head in Q4_0 (#9) would save about 1.3 ms, after a check of
   the perplexity.
 - **Attention at a long context** (#38): about 4 ms of a token at 8,000 positions, above the
