@@ -7,17 +7,17 @@
 //===----------------------------------------------------------------------===//
 // The byte-level BPE tokenizer of the Qwen2 and Qwen3 models. It reads the tokenizer file that
 // `scripts/convert_tokenizer.py` writes, and that script describes the file and the steps of
-// `encode`. The tables stay in the mapped file, and every lookup is a binary search in them.
+// `encode`. The tables stay in the mapped file, and every lookup is a binary search in them. A
+// function that opens a file takes a `&Files`, and one that prints takes the `Stdout`.
 import core::convert;
+import core::option;
 import core::ptr;
+import core::result;
+import std::fs;
+import std::io;
 import std::libc;
-import std::mmap;
+import std::string;
 import std::vec;
-
-extern {
-  fn strlen(s : *const i8) -> i64;
-  fn write(fd : i32, buf : *const i8, n : i64) -> i64;
-}
 
 /// The bytes "VXQTOK01" at the start of the file, read as one little-endian i64.
 const TOKENIZER_MAGIC : i64 = 3544415710829697110;
@@ -32,8 +32,9 @@ const HANGUL_V_COUNT : i32 = 21;
 const HANGUL_T_COUNT : i32 = 28;
 const HANGUL_N_COUNT : i32 = 588;
 
-/// A tokenizer file mapped into memory. Each pointer is a table of the file.
+/// A tokenizer file mapped into memory. Each pointer is a table of the file, in `map`.
 struct Tokenizer {
+  map : Option<Mapping>,
   base : *mut i8,
   size : i64,
   n_tokens : i32,
@@ -65,12 +66,6 @@ struct Tokenizer {
   compositions : *mut i32,
 }
 
-/// Whether `p` is MAP_FAILED, the address -1 that mmap gives when it fails.
-fn tokenizer_map_failed(p : *mut i8) -> bool {
-  let failed : *mut i8 = offset_mut(unsafe { 0 as *mut i8 }, -1);
-  return eq(p as *const i8, failed as *const i8);
-}
-
 /// The i64 word at `index` of the header.
 fn header_word(base : *mut i8, index : i64) -> i64 {
   let words : *mut i64 = base;
@@ -85,17 +80,16 @@ fn table(base : *mut i8, size : i64, index : i64) -> *mut i8 {
 }
 
 /// Maps the tokenizer file at `path` into memory.
-fn load_tokenizer(path : *const i8) -> Tokenizer {
-  let fd : i32 = unsafe { open(path, 0) };
-  assert(fd >= 0, "cannot open the tokenizer file");
-  let size : i64 = unsafe { lseek(fd, 0, 2) };
+pub fn load_tokenizer(files : &Files, path : &String) -> Tokenizer {
+  let file = File::open(files, path, OpenMode::Read).expect("cannot open the tokenizer file");
+  let map = file.map().expect("cannot map the tokenizer file into memory");
+  let size = map.len();
   assert(size >= 256, "the tokenizer file is too short");
-  let base : *mut i8 = unsafe { mmap(0 as *mut i8, size, 1, 1, fd, 0) };
-  assert(!tokenizer_map_failed(base), "cannot map the tokenizer file into memory");
-  unsafe { close(fd); }
+  let base = map.as_ptr() as *mut i8;
   assert(header_word(base, 0) == TOKENIZER_MAGIC, "this is not a tokenizer file of the Qwen app");
   assert(header_word(base, 1) == TOKENIZER_VERSION, "the tokenizer file has another format version");
   return Tokenizer {
+    map: Option<Mapping>::Some(map),
     base: base,
     size: size,
     n_tokens: header_word(base, 2) as i32,
@@ -129,10 +123,10 @@ fn load_tokenizer(path : *const i8) -> Tokenizer {
 }
 
 /// A tokenizer with no tokens, for a program that does not load one.
-fn no_tokenizer() -> Tokenizer {
+pub fn no_tokenizer() -> Tokenizer {
   let none : *mut i8 = unsafe { 0 as *mut i8 };
   return Tokenizer {
-    base: none, size: 0, n_tokens: 0, n_merges: 0, n_added: 0, n_letters: 0, n_numbers: 0,
+    map: Option<Mapping>::None, base: none, size: 0, n_tokens: 0, n_merges: 0, n_added: 0, n_letters: 0, n_numbers: 0,
     n_spaces: 0, n_decomposed: 0, n_combining: 0, n_compositions: 0,
     byte_tokens: none, token_starts: none, token_bytes: none, merge_pairs: none,
     merge_ranks: none, merge_tokens: none, added_tokens: none, added_special: none,
@@ -199,7 +193,8 @@ fn find_i64(keys : *mut i64, count : i32, key : i64) -> i32 {
   return -1;
 }
 
-/// Whether `c` is a letter, \p{L}.
+/// Whether `c` is in the class of letters of the regex: \p{L}, and also \p{M} for Qwen3.5. The
+/// tokenizer file has the class.
 fn is_letter(t : &Tokenizer, c : i32) -> bool {
   if c < 128 {
     return (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
@@ -228,7 +223,8 @@ fn is_newline(c : i32) -> bool {
   return c == 10 || c == 13;
 }
 
-/// Whether `c` is none of white space, a letter and a number, as [^\s\p{L}\p{N}].
+/// Whether `c` is none of white space, a letter and a number, as [^\s\p{L}\p{N}]. The letters
+/// are those of `is_letter`.
 fn is_other(t : &Tokenizer, c : i32) -> bool {
   return !is_space(t, c) && !is_letter(t, c) && !is_number(t, c);
 }
@@ -418,6 +414,9 @@ fn fold(c : i32) -> i32 {
 ///   5. \s*[\r\n]+
 ///   6. \s+(?!\S)
 ///   7. \s+
+/// The regex of Qwen3.5 has [\p{L}\p{M}] where this one has \p{L}, and the tokenizer file then puts
+/// the marks (\p{M}) in the class of letters. A mark as the optional first character of 2 gives
+/// the same piece as a mark among the letters, so the code is the same.
 fn piece_end(t : &Tokenizer, c : &Vec<i32>, i : i32, n : i32) -> i32 {
   let first = c.get(i);
   // 1. A contraction.
@@ -590,7 +589,7 @@ fn encode_ordinary(t : &Tokenizer, text : *const i8, start : i64, end : i64, out
 }
 
 /// The number of bytes of token `id`.
-fn token_length(t : &Tokenizer, id : i32) -> i64 {
+pkg fn token_length(t : &Tokenizer, id : i32) -> i64 {
   let first = unsafe { t.token_starts[id] };
   let last = unsafe { t.token_starts[id + 1] };
   return (last - first) as i64;
@@ -621,7 +620,7 @@ fn added_at(t : &Tokenizer, text : *const i8, at : i64, length : i64) -> i32 {
 }
 
 /// The token ids of the `length` bytes of UTF-8 text at `text`.
-fn encode(t : &Tokenizer, text : *const i8, length : i64) -> Vec<i32> {
+pub fn encode(t : &Tokenizer, text : *const i8, length : i64) -> Vec<i32> {
   let mut out = Vec<i32>::new();
   let mut segment : i64 = 0;
   let mut i : i64 = 0;
@@ -642,13 +641,13 @@ fn encode(t : &Tokenizer, text : *const i8, length : i64) -> Vec<i32> {
 
 /// The token ids of the NUL-terminated UTF-8 text at `text`.
 fn encode_c_str(t : &Tokenizer, text : *const i8) -> Vec<i32> {
-  return encode(t, text, unsafe { strlen(text) });
+  return encode(t, text, unsafe { string_length(text) } as i64);
 }
 
 // ------------------------------------------------------------ decode ---
 
 /// Whether `id` is a special added token, such as <|im_end|>.
-fn is_special(t : &Tokenizer, id : i32) -> bool {
+pub fn is_special(t : &Tokenizer, id : i32) -> bool {
   for k in 0..t.n_added {
     if unsafe { t.added_tokens[k] } == id {
       return unsafe { t.added_special[k] } != 0;
@@ -659,7 +658,7 @@ fn is_special(t : &Tokenizer, id : i32) -> bool {
 
 /// The id of the added token whose text is `name`, such as "<|im_end|>", or -1.
 fn added_token(t : &Tokenizer, name : *const i8) -> i32 {
-  let length = unsafe { strlen(name) };
+  let length = unsafe { string_length(name) } as i64;
   let id = added_at(t, name, 0, length);
   if id >= 0 && token_length(t, id) == length {
     return id;
@@ -669,20 +668,24 @@ fn added_token(t : &Tokenizer, name : *const i8) -> i32 {
 
 /// Writes the bytes of token `id` to standard output. A token can hold part of a UTF-8
 /// character, so the bytes of the next tokens complete it.
-fn write_token(t : &Tokenizer, id : i32) -> void {
+pub fn write_token(out : &mut Stdout, t : &Tokenizer, id : i32) -> void {
   assert(id >= 0 && id < t.n_tokens, "the token is not in the vocabulary");
   let first = unsafe { t.token_starts[id] } as i64;
-  let size = token_length(t, id);
-  if size > 0 {
-    unsafe { write(1, offset_mut(t.token_bytes, first), size); }
-  }
+  print_bytes(out, offset(t.token_bytes as *const i8, first), token_length(t, id));
   return;
 }
 
-/// Writes the `length` bytes at `text` to standard output.
-fn write_bytes(text : *const i8, length : i64) -> void {
+/// Writes the `length` bytes at `text` to standard output. A failed write is not an error, as
+/// for `print!`.
+pub fn print_bytes(out : &mut Stdout, text : *const i8, length : i64) -> void {
   if length > 0 {
-    unsafe { write(1, text, length); }
+    let mut bytes = Vec<u8>::with_capacity(length as i32);
+    let mut i : i64 = 0;
+    while i < length {
+      bytes.push(unsafe { text[i] } as u8);
+      i = i + 1;
+    }
+    let _written = out.write_all(&bytes);
   }
   return;
 }
@@ -695,35 +698,33 @@ struct Text {
   length : i64,
 }
 
-/// The bytes of the file at `path`, mapped into memory. An empty file has no bytes.
-fn read_text_file(path : *const i8) -> Text {
-  let fd : i32 = unsafe { open(path, 0) };
-  assert(fd >= 0, "cannot open the text file");
-  let size : i64 = unsafe { lseek(fd, 0, 2) };
-  assert(size >= 0, "cannot read the size of the text file");
+/// The bytes of the file at `path`, in new memory. An empty file has no bytes.
+pub fn read_text_file(files : &Files, path : &String) -> Text {
+  let file = File::open(files, path, OpenMode::Read).expect("cannot open the text file");
+  let map = file.map().expect("cannot map the text file into memory");
+  let size = map.len();
   if size == 0 {
-    unsafe { close(fd); }
     return Text {
       bytes: unsafe { 0 as *mut i8 }, length: 0
     };
   }
-  let base : *mut i8 = unsafe { mmap(0 as *mut i8, size, 1, 1, fd, 0) };
-  assert(!tokenizer_map_failed(base), "cannot map the text file into memory");
-  unsafe { close(fd); }
+  // A copy, because the file is unmapped when `map` drops.
+  let bytes : *mut i8 = unsafe { malloc((size + 1) as usize) };
+  copy_bytes(bytes, map.as_ptr() as *const i8, size);
   return Text {
-    bytes: base, length: size
+    bytes: bytes, length: size
   };
 }
 
 /// The NUL-terminated text at `text`.
-fn c_text(text : *const i8) -> Text {
+pub fn c_text(text : *const i8) -> Text {
   return Text {
-    bytes: text as *mut i8, length: unsafe { strlen(text) }
+    bytes: text as *mut i8, length: unsafe { string_length(text) } as i64
   };
 }
 
 /// Copies `length` bytes from `from` to `to`.
-fn copy_bytes(to : *mut i8, from : *const i8, length : i64) -> void {
+pub fn copy_bytes(to : *mut i8, from : *const i8, length : i64) -> void {
   let mut i : i64 = 0;
   while i < length {
     unsafe { to[i] = from[i]; }
@@ -735,7 +736,7 @@ fn copy_bytes(to : *mut i8, from : *const i8, length : i64) -> void {
 /// The request `text` in the chat format of the Qwen Instruct models, with no system message:
 /// <|im_start|>user, a new line, the text, <|im_end|>, a new line, <|im_start|>assistant and a new
 /// line. The tokens of the whole are not always the tokens of the parts, so this makes one text.
-fn chat_text(text : &Text) -> Text {
+pub fn chat_text(text : &Text) -> Text {
   let before = c_text("<|im_start|>user
 ");
   let after = c_text("<|im_end|>

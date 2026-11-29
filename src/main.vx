@@ -7,7 +7,7 @@
 //===----------------------------------------------------------------------===//
 // Generates tokens with greedy decoding, on the GPU:
 //
-//   vxc src/main.vx --package qwen=src --host default \
+//   vxc -O2 src/main.vx --package qwen=src --host default \
 //       --machine ~/.vx/current/fleet/m4-uma.vx -- WEIGHTS --tokens 750,75698,1445 --steps 16
 //   vxc src/main.vx ... -- WEIGHTS --tokenizer TOKENIZER --prompt "def fibonacci(n):" --steps 64
 //   vxc src/main.vx ... -- WEIGHTS --tokenizer TOKENIZER --chat --prompt-file FILE --steps 512
@@ -19,58 +19,95 @@
 // --prompt-file FILE. The program prints the prompt and the text that it generates. It stops at a
 // special token, such as <|im_end|>, or after --steps tokens. --chat puts the prompt in the chat
 // format of the Instruct models and prints only the reply. --lines prints the lines of --tokens
-// in place of the text.
+// in place of the text. Qwen3.5 and Qwen3.6 think before they reply by default; with --chat, the
+// prompt turns the thinking off, as the chat template does with enable_thinking=false, unless
+// --think is given. --ignore-eos does not stop at a special token, so the text runs for --steps
+// tokens, as llama.cpp's --ignore-eos. --prompt-runs K (Qwen3.5 and Qwen3.6) runs the prompt K
+// times, each on a fresh state, and prints the time of each run: the first run includes the first
+// launch of each kernel. The tokens come from the last run.
 import core::convert;
+import std::fs;
+import std::io;
+import std::libc;
+import std::root;
+import std::string;
 import std::time;
 import std::vec;
 import qwen::weights;
 import qwen::model;
+import qwen::mtp35;
+import qwen::qwen35;
+import qwen::prefill35;
 import qwen::prefill;
 import qwen::session;
 import qwen::speculate;
 import qwen::round;
+import qwen::round35;
 import qwen::tokenizer;
 
 /// The options of the command line.
 struct Options {
-  weights : *const i8,
-  tokens : *const i8,
-  tokenizer : *const i8,
-  prompt : *const i8,
-  prompt_file : *const i8,
-  steps : *const i8,
+  weights : String,
+  tokens : String,
+  tokenizer : String,
+  prompt : String,
+  prompt_file : String,
+  steps : String,
   has_tokens : bool,
   has_tokenizer : bool,
   has_prompt : bool,
   has_prompt_file : bool,
   has_steps : bool,
-  context : *const i8,
+  context : String,
   has_context : bool,
-  requests : *const i8,
+  requests : String,
   has_requests : bool,
-  replies : *const i8,
+  replies : String,
   has_replies : bool,
   session : bool,
   chat : bool,
   lines : bool,
-  draft : *const i8,
+  draft : String,
   has_draft : bool,
+  mtp : String,
+  has_mtp : bool,
+  mtp_vocab : String,
+  has_mtp_vocab : bool,
+  think : bool,
+  ignore_eos : bool,
+  prompt_runs : String,
+  has_prompt_runs : bool,
 }
 
-/// The options of `argv`. Asserts that they are complete and that they fit together.
-fn parse_options(argc : i32, argv : *mut *mut i8) -> Options {
+/// A copy of `word`.
+fn copy(word : &String) -> String {
+  let mut c = String::new();
+  c.push_str(word);
+  return c;
+}
+
+/// The options of the words of the command line. Asserts that they are complete and that they fit
+/// together.
+fn parse_options(args : &Vec<String>) -> Options {
+  let argc = args.len();
   assert(argc >= 4, "give: WEIGHTS --tokens 1,2,3 --steps N, or WEIGHTS --tokenizer FILE (--prompt TEXT | --prompt-file FILE) [--chat] [--lines] --steps N");
-  let empty : *const i8 = "";
   let mut o = Options {
-    weights: unsafe { argv[1] }, tokens: empty, tokenizer: empty, prompt: empty, prompt_file: empty,
-    steps: empty, has_tokens: false, has_tokenizer: false, has_prompt: false, has_prompt_file: false,
-    has_steps: false, context: empty, has_context: false, requests: empty, has_requests: false, replies: empty, has_replies: false, session: false, chat: false, lines: false, draft: empty, has_draft: false,
+    weights: copy(args.get_ref(1)), tokens: String::new(), tokenizer: String::new(), prompt: String::new(), prompt_file: String::new(),
+    steps: String::new(), has_tokens: false, has_tokenizer: false, has_prompt: false, has_prompt_file: false,
+    has_steps: false, context: String::new(), has_context: false, requests: String::new(), has_requests: false, replies: String::new(), has_replies: false, session: false, chat: false, lines: false, draft: String::new(), has_draft: false, mtp: String::new(), has_mtp: false, mtp_vocab: String::new(), has_mtp_vocab: false, think: false, ignore_eos: false, prompt_runs: String::new(), has_prompt_runs: false,
   };
   let mut i = 2;
   while i < argc {
-    let name = unsafe { argv[i] };
+    // One copy of each word as a C string. It is never freed, as the words of argv are not.
+    let name = args.get_ref(i).as_c_str();
     if same(name, "--chat") {
       o.chat = true;
+      i = i + 1;
+    } else if same(name, "--think") {
+      o.think = true;
+      i = i + 1;
+    } else if same(name, "--ignore-eos") {
+      o.ignore_eos = true;
       i = i + 1;
     } else if same(name, "--session") {
       o.session = true;
@@ -80,34 +117,43 @@ fn parse_options(argc : i32, argv : *mut *mut i8) -> Options {
       i = i + 1;
     } else {
       assert(i + 1 < argc, "give: WEIGHTS --tokens 1,2,3 --steps N, or WEIGHTS --tokenizer FILE (--prompt TEXT | --prompt-file FILE) [--chat] [--lines] --steps N");
-      let value = unsafe { argv[i + 1] };
+      let value = args.get_ref(i + 1);
       if same(name, "--tokens") {
-        o.tokens = value;
+        o.tokens = copy(value);
         o.has_tokens = true;
       } else if same(name, "--tokenizer") {
-        o.tokenizer = value;
+        o.tokenizer = copy(value);
         o.has_tokenizer = true;
       } else if same(name, "--prompt") {
-        o.prompt = value;
+        o.prompt = copy(value);
         o.has_prompt = true;
       } else if same(name, "--prompt-file") {
-        o.prompt_file = value;
+        o.prompt_file = copy(value);
         o.has_prompt_file = true;
       } else if same(name, "--context") {
-        o.context = value;
+        o.context = copy(value);
         o.has_context = true;
       } else if same(name, "--requests") {
-        o.requests = value;
+        o.requests = copy(value);
         o.has_requests = true;
       } else if same(name, "--replies") {
-        o.replies = value;
+        o.replies = copy(value);
         o.has_replies = true;
       } else if same(name, "--draft") {
-        o.draft = value;
+        o.draft = copy(value);
         o.has_draft = true;
+      } else if same(name, "--mtp") {
+        o.mtp = copy(value);
+        o.has_mtp = true;
+      } else if same(name, "--mtp-vocab") {
+        o.mtp_vocab = copy(value);
+        o.has_mtp_vocab = true;
+      } else if same(name, "--prompt-runs") {
+        o.prompt_runs = copy(value);
+        o.has_prompt_runs = true;
       } else {
         assert(same(name, "--steps"), "give: WEIGHTS --tokens 1,2,3 --steps N, or WEIGHTS --tokenizer FILE (--prompt TEXT | --prompt-file FILE) [--chat] [--lines] --steps N");
-        o.steps = value;
+        o.steps = copy(value);
         o.has_steps = true;
       }
       i = i + 2;
@@ -122,19 +168,19 @@ fn parse_options(argc : i32, argv : *mut *mut i8) -> Options {
   let no_text = !o.has_prompt && !o.has_prompt_file;
   assert((o.has_tokens && no_text) || (o.has_tokenizer && !o.has_tokens && one_text), "give: WEIGHTS --tokens 1,2,3 --steps N, or WEIGHTS --tokenizer FILE (--prompt TEXT | --prompt-file FILE) [--chat] [--lines] --steps N");
   assert(o.has_tokenizer || (!o.chat && !o.lines), "--chat and --lines need --tokenizer");
+  assert(o.chat || !o.think, "--think needs --chat");
   return o;
 }
 
 /// The comma-separated numbers of `text`. Asserts that it has only digits and commas, and no empty
 /// number.
-fn parse_numbers(text : *const i8) -> Vec<i32> {
+fn parse_numbers(text : &String) -> Vec<i32> {
   let mut numbers = Vec<i32>::new();
   let mut value : i32 = 0;
   let mut digits = 0;
   let mut empty = false;
-  let mut i : i64 = 0;
-  let mut ch = i32::from(unsafe { text[0] });
-  while ch != 0 {
+  for i in 0..text.len() {
+    let ch = i32::from(text.byte(i));
     if ch == 44 {
       empty = empty || digits == 0;
       numbers.push(value);
@@ -145,8 +191,6 @@ fn parse_numbers(text : *const i8) -> Vec<i32> {
       value = value * 10 + (ch - 48);
       digits = digits + 1;
     }
-    i = i + 1;
-    ch = i32::from(unsafe { text[i] });
   }
   assert(!empty && digits > 0, "an empty number in a comma-separated list");
   numbers.push(value);
@@ -180,20 +224,44 @@ fn read_logit(logits : &Tensor<f32, [?], Memory::HBM>, token : i32) -> f32 {
 
 /// Whether the C string `a` is `b`.
 fn same(a : *const i8, b : *const i8) -> bool {
-  return unsafe { strcmp(a, b) } == 0;
+  return unsafe { string_compare(a, b) } == 0;
+}
+
+/// The bytes of `a` and then those of `b`, in new memory.
+fn join_text(a : &Text, b : &Text) -> Text {
+  let length = a.length + b.length;
+  let bytes : *mut i8 = unsafe { malloc((length + 1) as usize) };
+  copy_bytes(bytes, a.bytes, a.length);
+  copy_bytes(offset_mut(bytes, a.length), b.bytes, b.length);
+  return Text {
+    bytes: bytes, length: length
+  };
 }
 
 /// The token ids of the prompt: the numbers of --tokens, or the tokens of the text.
-fn prompt_ids(o : &Options, t : &Tokenizer) -> Vec<i32> {
+fn prompt_ids(files : &Files, o : &Options, t : &Tokenizer) -> Vec<i32> {
   if o.has_tokens {
-    return parse_numbers(o.tokens);
+    return parse_numbers(&o.tokens);
   }
   let text = if o.has_prompt {
-    c_text(o.prompt)
+    c_text(o.prompt.as_c_str())
   } else {
-    read_text_file(o.prompt_file)
+    read_text_file(files, &o.prompt_file)
   };
-  let full = if o.chat {
+  let full = if o.chat && weight_file_arch(files, &o.weights) == 1 {
+    // The chat template of Qwen3.5 and Qwen3.6 opens the reply with a <think> block.
+    let reply = if o.think {
+      c_text("<think>
+")
+    } else {
+      c_text("<think>
+
+</think>
+
+")
+    };
+    join_text(&chat_text(&text), &reply)
+  } else if o.chat {
     chat_text(&text)
   } else {
     text
@@ -204,22 +272,28 @@ fn prompt_ids(o : &Options, t : &Tokenizer) -> Vec<i32> {
 }
 
 /// Shows token number `step`, as the loop of `main` does: its text, or a line with its logit.
-/// Gives false at the end of the text, where the loop stops.
-fn show(t : &Tokenizer, w : &Weights, text_mode : bool, step : i32, token : i32, logit : f32) -> bool {
+/// Gives false at the end of the text, where the loop stops. With `eos` -1 (--ignore-eos), the text
+/// has no end.
+fn show(out : &mut Stdout, t : &Tokenizer, eos : i32, text_mode : bool, step : i32, token : i32, logit : f32) -> bool {
   if text_mode {
-    if is_special(t, token) || token == w.config.eos_token_id {
+    if ends_text(t, eos, token) {
       return false;
     }
-    write_token(t, token);
+    write_token(out, t, token);
   } else {
     println!("step={} token={} logit={};", step, token, logit);
   }
   return true;
 }
 
+/// True when `token` ends the text: a special token or `eos`. Nothing ends it when `eos` is -1.
+fn ends_text(t : &Tokenizer, eos : i32, token : i32) -> bool {
+  return eos >= 0 && (is_special(t, token) || token == eos);
+}
+
 /// The logit `token` of position j of a round.
-fn round_logit(r : &Round, j : i32, token : i32) -> f32 {
-  let h = transfer(&r.logits, Memory::CPU_DRAM);
+fn round_logit(logits : &Tensor<f32, [?, ?], Memory::HBM>, j : i32, token : i32) -> f32 {
+  let h = transfer(logits, Memory::CPU_DRAM);
   return h[j][token];
 }
 
@@ -229,7 +303,7 @@ fn round_logit(r : &Round, j : i32, token : i32) -> f32 {
 /// row that accepted nothing, until a longer match than theirs appears. A draft has up to `max`
 /// tokens. `first` is the first generated token, from the logits in `s.logits`. Shows the same
 /// `steps` tokens as the loop of `main`, and gives the number of tokens after the first.
-fn generate_with_drafts(w : &Weights, s : &mut State, t : &Tokenizer, text_mode : bool, prompt : &Vec<i32>, first : i32, steps : i32, max : i32, start : &mut Instant) -> i32 {
+fn generate_with_drafts(out : &mut Stdout, w : &Weights, s : &mut State, t : &Tokenizer, eos : i32, text_mode : bool, prompt : &Vec<i32>, first : i32, steps : i32, max : i32, start : &mut Instant) -> i32 {
   assert(can_round(w), "--draft needs a model of Q4_0 experts with QK norms, head_dim 128 and a 6-bit lm_head");
   assert(max >= 1 && max < ROUND_MAX, "--draft must be 1 to ROUND_MAX - 1");
   assert(steps >= ROUND_MAX, "--draft needs --steps of at least ROUND_MAX");
@@ -270,7 +344,7 @@ fn generate_with_drafts(w : &Weights, s : &mut State, t : &Tokenizer, text_mode 
   // Rounds in a row that accepted nothing, and the length of the match of the last of them.
   let mut misses = 0;
   let mut missed_length = 0;
-  let mut going = show(t, w, text_mode, 0, token, read_logit(&s.logits, token));
+  let mut going = show(out, t, eos, text_mode, 0, token, read_logit(&s.logits, token));
   while going && step + 1 < steps {
     let room = steps - step - 1;
     let m = longest_match(&context);
@@ -308,7 +382,7 @@ fn generate_with_drafts(w : &Weights, s : &mut State, t : &Tokenizer, text_mode 
         if !text_mode {
           logit = read_logit(&s.logits, token);
         }
-        going = show(t, w, text_mode, step, token, logit);
+        going = show(out, t, eos, text_mode, step, token, logit);
         j = j + 1;
       }
       run = i32::min(run * 2, AHEAD);
@@ -332,9 +406,9 @@ fn generate_with_drafts(w : &Weights, s : &mut State, t : &Tokenizer, text_mode 
         step = step + 1;
         let mut logit : f32 = 0.0;
         if !text_mode {
-          logit = round_logit(&r, j, token);
+          logit = round_logit(&r.logits, j, token);
         }
-        going = show(t, w, text_mode, step, token, logit);
+        going = show(out, t, eos, text_mode, step, token, logit);
         more = j < k && draft[j] == token;
         if more {
           accepted = accepted + 1;
@@ -354,26 +428,573 @@ fn generate_with_drafts(w : &Weights, s : &mut State, t : &Tokenizer, text_mode 
   return step;
 }
 
-fn main(argc : i32, argv : *mut *mut i8) -> i32 {
-  let o = parse_options(argc, argv);
+/// `generate_with_drafts` for a Qwen3.5 or Qwen3.6 model (src/round35.vx). After each round,
+/// `commit_round35` writes the DeltaNet states of the tokens that the round keeps. The first step
+/// is a plain step that compiles the kernels of a token, so the clock starts after it and the
+/// count of tokens leaves it out.
+fn generate_with_drafts35(out : &mut Stdout, w : &Qwen35Weights, s : &mut Qwen35State, t : &Tokenizer, eos : i32, text_mode : bool, prompt : &Vec<i32>, first : i32, steps : i32, max : i32, start : &mut Instant) -> i32 {
+  assert(can_round35(w), "--draft needs a model of Q4_0 layers and experts and a 6-bit lm_head");
+  assert(max >= 1 && max < ROUND_MAX, "--draft must be 1 to ROUND_MAX - 1");
+  assert(steps >= ROUND_MAX, "--draft needs --steps of at least ROUND_MAX");
+  let mut r = new_round35(&w.config);
+  let mut ring = Vec<Slot>::new();
+  for j in 0..AHEAD {
+    ring.push(Slot {
+      next: transfer(Tensor<i32>([1]), Memory::HBM),
+    });
+  }
+  let mut context = Vec<i32>::new();
+  for i in 0..prompt.len() {
+    context.push(prompt[i]);
+  }
+  let mut token = first;
+  context.push(token);
+  // The position of `token`, which is not in the KV cache yet.
+  let mut pos = prompt.len();
+  let mut step = 0;
+  let mut going = show(out, t, eos, text_mode, 0, token, read_logit(&s.logits, token));
+  if going {
+    let mut h = Tensor<i32>([1]);
+    h[0] = token;
+    let input = transfer(h, Memory::HBM);
+    run_qwen35_layers(w, s, &input, pos);
+    predict_qwen35(w, s, &mut ring[0].next);
+    token = read_token(&ring[0].next);
+    context.push(token);
+    step = 1;
+    pos = pos + 1;
+    going = show(out, t, eos, text_mode, step, token, read_logit(&s.logits, token));
+  }
+  // One run of the round kernels for each n to 8, so that their compile time is not in the time
+  // of a token. They write rows of the KV cache that later tokens write again before they read
+  // them, and no DeltaNet state.
+  let mut warm = Vec<i32>::new();
+  for n in 1..9 {
+    warm.push(token);
+    run_round35(w, s, &mut r, &warm, pos, n);
+  }
+  let _ready = transfer(&r.next, Memory::CPU_DRAM);
+  *start = Instant::now();
+  let first_step = step;
+  let mut run = 1;
+  let mut rounds = 0;
+  let mut drafted = 0;
+  let mut accepted = 0;
+  while going && step + 1 < steps {
+    let room = steps - step - 1;
+    let m = longest_match(&context);
+    // No backoff after misses, unlike `generate_with_drafts`: a round of 2 positions costs little
+    // more than a step, so the simulation of `draft_length35` found drafts after misses best.
+    let k_max = i32::min(i32::min(draft_length35(m.length), max), room - 1);
+    let draft = tokens_after(&context, m.end, k_max);
+    let k = draft.len();
+    if k == 0 {
+      let mut n = 1;
+      if text_mode {
+        n = i32::min(run, room);
+      }
+      let mut h = Tensor<i32>([1]);
+      h[0] = token;
+      let input = transfer(h, Memory::HBM);
+      run_qwen35_layers(w, s, &input, pos);
+      predict_qwen35(w, s, &mut ring[0].next);
+      for j in 1..n {
+        run_qwen35_layers(w, s, &ring[j - 1].next, pos + j);
+        predict_qwen35(w, s, &mut ring[j].next);
+      }
+      let mut j = 0;
+      while j < n && going {
+        token = read_token(&ring[j].next);
+        context.push(token);
+        step = step + 1;
+        pos = pos + 1;
+        let mut logit : f32 = 0.0;
+        if !text_mode {
+          logit = read_logit(&s.logits, token);
+        }
+        going = show(out, t, eos, text_mode, step, token, logit);
+        j = j + 1;
+      }
+      run = i32::min(run * 2, AHEAD);
+    } else {
+      run = 1;
+      let mut inputs = Vec<i32>::new();
+      inputs.push(token);
+      for i in 0..k {
+        inputs.push(draft[i]);
+      }
+      run_round35(w, s, &mut r, &inputs, pos, k + 1);
+      let choice = transfer(&r.next, Memory::CPU_DRAM);
+      rounds = rounds + 1;
+      drafted = drafted + k;
+      let mut j = 0;
+      let mut more = true;
+      while more && going {
+        token = choice[j];
+        context.push(token);
+        step = step + 1;
+        let mut logit : f32 = 0.0;
+        if !text_mode {
+          logit = round_logit(&r.logits, j, token);
+        }
+        going = show(out, t, eos, text_mode, step, token, logit);
+        more = j < k && draft[j] == token;
+        if more {
+          accepted = accepted + 1;
+          j = j + 1;
+        }
+      }
+      // Inputs 0 to j of the round are kept: the last accepted token and the j draft tokens
+      // before the first miss.
+      commit_round35(w, s, &r, j + 1);
+      pos = pos + j + 1;
+    }
+  }
+  println!("rounds={} drafted={} accepted={};", rounds, drafted, accepted);
+  return step - first_step;
+}
+
+/// The share of kept drafts from which a round of MTP drafts takes its longest drafts
+/// (`generate_with_mtp35`).
+const MTP_LONG_SHARE : f64 = 0.85;
+
+/// The share of kept drafts from which a round takes the second number of `--mtp K,L` drafts.
+const MTP_LONGER_SHARE : f64 = 0.95;
+
+/// With --draft D and --mtp, the shortest match in the context from which a round drafts up to D
+/// tokens of the context and not from the MTP layer. `--draft D,M` sets it to M. A match of 16 is
+/// the longest that `longest_match` finds. Shorter matches often give drafts that the round does not
+/// keep, and such a round costs more than the MTP round that it replaces.
+const MTP_CONTEXT_MATCH : i32 = MATCH_MAX;
+
+/// The tokens that an MTP draft comes from without --mtp-vocab: ids 0 to MTP_VOCAB - 1. On the
+/// tuning prompts, the drafts of Qwen3.6-35B-A3B from these tokens are kept as often as those from
+/// all 248,320, and the rows of lm_head that they read are a quarter.
+const MTP_VOCAB : i32 = 65536;
+
+/// Puts `token` into a tensor of one value in GPU memory.
+fn upload_token(token : i32) -> Tensor<i32, [?], Memory::HBM> {
+  let mut h = Tensor<i32>([1]);
+  h[0] = token;
+  return transfer(h, Memory::HBM);
+}
+
+/// Drafts from the MTP layer of the model (src/mtp35.vx), checked by rounds as in
+/// `generate_with_drafts35`. Each round drafts up to `max` tokens, one row of the MTP layer each,
+/// from the last token and h of the position before it; then `run_round35` checks them. The rows of
+/// the tokens that the round keeps then run again with the true h of the model, from `r.xn`. The
+/// prompt must have filled the MTP rows before its last position (`prefill_qwen35_mtp`), and s.xn
+/// must hold h of its last position (`predict_qwen35`). The first step is a plain step that
+/// compiles the kernels of a token, so the clock starts after it and the count of tokens leaves
+/// it out. The drafts come from tokens 0 to vocab - 1 (`mtp35_step`).
+///
+/// A round of 1 draft (2 positions) costs little more than a plain step, but 2 or 3 drafts (3 or 4
+/// positions) cost a second pass of the round kernels, which take 2 positions at a time. So a round
+/// drafts `max` tokens while the drafts are likely to be kept, and 1 token otherwise: `kept` is a
+/// running mean of the share of drafts that the rounds keep, of each draft up to the first miss.
+/// With the cost of a round at 4 positions about 1.7 times that at 2, `max` drafts pay from a
+/// share of about MTP_LONG_SHARE.
+fn generate_with_mtp35(out : &mut Stdout, w : &Qwen35Weights, s : &mut Qwen35State, m : &mut Mtp35State, t : &Tokenizer, eos : i32, text_mode : bool, prompt : &Vec<i32>, first : i32, steps : i32, max : i32, long : i32, long_share : f64, ctx_max : i32, ctx_match : i32, vocab : i32, start : &mut Instant) -> i32 {
+  assert(can_round35(w), "--mtp needs a model of Q4_0 layers and experts and a 6-bit lm_head");
+  assert(w.mtp.len() == 1, "--mtp needs a weight file with the MTP layer");
+  assert(max >= 1 && max < ROUND_MAX, "--mtp must be 1 to ROUND_MAX - 1");
+  assert(long < ROUND_MAX, "the second number of --mtp must be below ROUND_MAX");
+  assert(ctx_max < ROUND_MAX, "the drafts from the context must be below ROUND_MAX");
+  let most = i32::max(i32::max(max, long), ctx_max);
+  let c = &w.config;
+  let mut r = new_round35(c);
+  let mut slots = Vec<Slot>::new();
+  for j in 0..ROUND_MAX + 1 {
+    slots.push(Slot {
+      next: transfer(Tensor<i32>([1]), Memory::HBM),
+    });
+  }
+  let mut token = first;
+  let mut context = Vec<i32>::new();
+  for i in 0..prompt.len() {
+    context.push(prompt[i]);
+  }
+  context.push(token);
+  // The position of `token`, which is not in the KV cache yet. m.h holds h of the position before.
+  let mut pos = prompt.len();
+  copy_f32(&mut m.h, &s.xn, c.hidden_size);
+  let mut step = 0;
+  let mut going = show(out, t, eos, text_mode, 0, token, read_logit(&s.logits, token));
+  if going {
+    // A plain step, and the MTP row of its token, which also compile their kernels.
+    m.token = upload_token(token);
+    mtp35_step(w, s, m, pos - 1, true, vocab);
+    let input = upload_token(token);
+    run_qwen35_layers(w, s, &input, pos);
+    predict_qwen35(w, s, &mut slots[2].next);
+    copy_f32(&mut m.h, &s.xn, c.hidden_size);
+    token = read_token(&slots[2].next);
+    context.push(token);
+    step = 1;
+    pos = pos + 1;
+    going = show(out, t, eos, text_mode, step, token, read_logit(&s.logits, token));
+  }
+  // One run of the round kernels for each n to max + 1, so that their compile time is not in the
+  // time of a token. They write rows of the KV cache that later tokens write again before they
+  // read them, and no DeltaNet state.
+  // The same for the MTP rows after a round, which write MTP rows that later drafts write again
+  // before they read them, and m.token and m.h, which the first round sets again.
+  let mut warm = Vec<i32>::new();
+  for n in 1..most + 2 {
+    warm.push(token);
+    run_round35(w, s, &mut r, &warm, pos, n);
+    mtp35_rows(w, s, &mut r, m, pos, n, vocab);
+  }
+  copy_f32(&mut m.h, &s.xn, c.hidden_size);
+  let _ready = transfer(&r.next, Memory::CPU_DRAM);
+  // m.token has the first draft of the next round when the last round ran the MTP rows.
+  let mut first_draft = false;
+  *start = Instant::now();
+  let first_step = step;
+  let mut rounds = 0;
+  let mut drafted = 0;
+  let mut accepted = 0;
+  let mut kept : f64 = MTP_LONG_SHARE;
+  let mut ctx_rounds = 0;
+  let mut ctx_drafted = 0;
+  let mut ctx_accepted = 0;
+  while going && step + 1 < steps {
+    let room = steps - step - 1;
+    let want = if long > max && kept >= long_share {
+      long
+    } else if kept >= MTP_LONG_SHARE {
+      max
+    } else {
+      1
+    };
+    // With ctx_max > 0, a round whose context has a match of at least ctx_match tokens drafts up to
+    // ctx_max tokens of the context after the match, as `generate_with_drafts35` does, and not
+    // from the MTP layer.
+    let mut ctx = Vec<i32>::new();
+    if ctx_max > 0 && room > 1 {
+      let cm = longest_match(&context);
+      if cm.length >= ctx_match {
+        ctx = tokens_after(&context, cm.end, i32::min(ctx_max, room - 1));
+      }
+    }
+    let from_context = ctx.len() > 0;
+    let k = if from_context {
+      ctx.len()
+    } else {
+      i32::min(want, room - 1)
+    };
+    if k == 0 {
+      // The last token: a plain step.
+      let input = upload_token(token);
+      run_qwen35_layers(w, s, &input, pos);
+      predict_qwen35(w, s, &mut slots[1].next);
+      token = read_token(&slots[1].next);
+      context.push(token);
+      step = step + 1;
+      pos = pos + 1;
+      let mut logit : f32 = 0.0;
+      if !text_mode {
+        logit = read_logit(&s.logits, token);
+      }
+      going = show(out, t, eos, text_mode, step, token, logit);
+    } else {
+      // Draft j + 1, from row pos - 1 + j of the MTP layer, goes to slots[j].
+      // The first round also runs MTP row pos - 1, so that the MTP rows have no gap.
+      if !first_draft {
+        m.token = upload_token(token);
+        mtp35_step(w, s, m, pos - 1, true, vocab);
+      }
+      let mut draft = Vec<i32>::new();
+      if from_context {
+        for j in 0..k {
+          draft.push(ctx[j]);
+        }
+      } else {
+        copy_token(&mut slots[0].next, &m.token);
+        for j in 1..k {
+          mtp35_step(w, s, m, pos - 1 + j, true, vocab);
+          copy_token(&mut slots[j].next, &m.token);
+        }
+        for j in 0..k {
+          draft.push(read_token(&slots[j].next));
+        }
+      }
+      let mut inputs = Vec<i32>::new();
+      inputs.push(token);
+      for i in 0..k {
+        inputs.push(draft[i]);
+      }
+      run_round35(w, s, &mut r, &inputs, pos, k + 1);
+      let choice = transfer(&r.next, Memory::CPU_DRAM);
+      rounds = rounds + 1;
+      drafted = drafted + k;
+      if from_context {
+        ctx_rounds = ctx_rounds + 1;
+        ctx_drafted = ctx_drafted + k;
+      }
+      let mut j = 0;
+      let mut more = true;
+      while more && going {
+        token = choice[j];
+        context.push(token);
+        step = step + 1;
+        let mut logit : f32 = 0.0;
+        if !text_mode {
+          logit = round_logit(&r.logits, j, token);
+        }
+        going = show(out, t, eos, text_mode, step, token, logit);
+        more = j < k && draft[j] == token;
+        if more {
+          accepted = accepted + 1;
+          j = j + 1;
+          if from_context {
+            ctx_accepted = ctx_accepted + 1;
+          } else {
+            kept = kept * 0.9 + 0.1;
+          }
+        } else if j < k && !from_context {
+          kept = kept * 0.9;
+        }
+      }
+      // Inputs 0 to j of the round are kept: the last token and the j drafts before the first
+      // miss. MTP rows pos to pos + j then run with the true h of positions pos to pos + j and
+      // the tokens after them, the kept drafts and `token`. The last row gives the first draft of
+      // the next round.
+      commit_round35(w, s, &r, j + 1);
+      mtp35_rows(w, s, &mut r, m, pos, j + 1, vocab);
+      first_draft = true;
+      pos = pos + j + 1;
+    }
+  }
+  if ctx_max > 0 {
+    println!("context_drafts: rounds={} drafted={} kept={};", ctx_rounds, ctx_drafted, ctx_accepted);
+  }
+  println!("rounds={} drafted={} accepted={};", rounds, drafted, accepted);
+  return step - first_step;
+}
+
+
+/// `main` for a Qwen3.5 or Qwen3.6 model (weight file v2, arch 1). The prompt runs in chunks
+/// (src/prefill35.vx). With --draft, the tokens come from `generate_with_drafts35`. Prints the
+/// same lines as `main`.
+fn run_qwen35(out : &mut Stdout, files : &Files, path : &String, t : &Tokenizer, text_mode : bool, chat : bool, ignore_eos : bool, prompt : &Vec<i32>, steps : i32, draft : i32, draft_match : i32, mtp : i32, mtp_long : i32, mtp_share : f64, mtp_vocab : i32, runs : i32) -> i32 {
+  let w = load_qwen35_weights(files, path);
+  let eos = if ignore_eos {
+    -1
+  } else {
+    w.config.eos_token_id
+  };
+  let count = prompt.len();
+  let mut s = new_qwen35_state(&w.config, count + steps);
+  for i in 0..count {
+    assert(prompt[i] < w.config.vocab_size, "a token of the prompt is not in the vocabulary");
+  }
+  let ahead = if text_mode {
+    AHEAD
+  } else {
+    1
+  };
+  let mut slots = Vec<Slot>::new();
+  for i in 0..ahead + 1 {
+    slots.push(Slot {
+      next: transfer(Tensor<i32>([1]), Memory::HBM)
+    });
+  }
+  if text_mode {
+    if !chat {
+      for i in 0..count {
+        write_token(out, t, prompt[i]);
+      }
+    }
+  } else {
+    print!("prompt=");
+    for i in 0..count {
+      if i > 0 {
+        print!(",");
+      }
+      print!("{}", prompt[i]);
+    }
+    println!(";");
+  }
+  // Each run of the prompt starts from a fresh state, made before its clock starts. The runs use the
+  // same tensors of the chunk, as a session does, made before the first clock starts, as llama.cpp
+  // makes its buffers when it loads the model.
+  let mut p = new_prefill35(&w.config, prefill35_chunk(count));
+  // The first run of a kernel compiles it. So before the first clock starts, the first tokens of
+  // the prompt (up to 16) go through every kernel of the prompt and of `predict_qwen35`, with a
+  // small state of their own, as llama.cpp runs a warm-up batch when it loads a model. The kernels
+  // of a chunk do not depend on its number of tokens.
+  let mut warm_prompt = Vec<i32>::new();
+  for i in 0..i32::min(count, 16) {
+    warm_prompt.push(prompt[i]);
+  }
+  let mut warm = new_qwen35_state(&w.config, warm_prompt.len());
+  // With --mtp, the prompt also fills the rows of the MTP layer.
+  let mut m = if mtp > 0 {
+    new_mtp35_state(&w.config, count + steps)
+  } else {
+    new_mtp35_state_none()
+  };
+  if mtp > 0 {
+    let mut warm_m = new_mtp35_state(&w.config, warm_prompt.len());
+    prefill_qwen35_mtp(&w, &mut warm, &mut warm_m, &mut p, &warm_prompt);
+  } else {
+    prefill_qwen35_with(&w, &mut warm, &mut p, &warm_prompt);
+  }
+  predict_qwen35(&w, &mut warm, &mut slots[0].next);
+  read_token(&slots[0].next);
+  let mut tokens = Vec<i32>::new();
+  let mut prompt_ms : f64 = 0.0;
+  for run in 0..runs {
+    if run > 0 {
+      s = new_qwen35_state(&w.config, count + steps);
+    }
+    let prompt_start = Instant::now();
+    if mtp > 0 {
+      if run > 0 {
+        m = new_mtp35_state(&w.config, count + steps);
+      }
+      prefill_qwen35_mtp(&w, &mut s, &mut m, &mut p, prompt);
+    } else {
+      prefill_qwen35_with(&w, &mut s, &mut p, prompt);
+    }
+    predict_qwen35(&w, &mut s, &mut slots[0].next);
+    tokens = Vec<i32>::new();
+    tokens.push(read_token(&slots[0].next));
+    prompt_ms = f64::from(prompt_start.elapsed().as_secs_f32()) * 1000.0;
+    if runs > 1 {
+      println!("time prompt_ms={};", prompt_ms);
+    }
+  }
+  let mut start = Instant::now();
+  let mut decoded = 0;
+  // --draft with --mtp: the drafts come from the context where it has a match of at least
+  // draft_match tokens, and from the MTP layer otherwise.
+  if draft > 0 && mtp == 0 {
+    decoded = generate_with_drafts35(out, &w, &mut s, t, eos, text_mode, prompt, tokens[0], steps, draft, &mut start);
+  }
+  if mtp > 0 {
+    let vocab = if mtp_vocab > 0 {
+      mtp_vocab
+    } else {
+      i32::min(MTP_VOCAB, w.config.vocab_size)
+    };
+    decoded = generate_with_mtp35(out, &w, &mut s, &mut m, t, eos, text_mode, prompt, tokens[0], steps, mtp, mtp_long, mtp_share, draft, draft_match, vocab, &mut start);
+  }
+  for step in 0..steps {
+    if draft > 0 || mtp > 0 {
+      break;
+    }
+    let token = tokens[step];
+    if text_mode {
+      if ends_text(t, eos, token) {
+        break;
+      }
+      write_token(out, t, token);
+    } else {
+      println!("step={} token={} logit={};", step, token, read_logit(&s.logits, token));
+    }
+    if step == 1 {
+      // The tokens of step 0 compile the kernels of a step, so the clock starts after them. (A token
+      // cannot run twice to warm up, as in `main`: the DeltaNet would update its state twice.)
+      start = Instant::now();
+    }
+    if step + 1 < steps && tokens.len() == step + 1 {
+      let mut n = steps - 1 - step;
+      if n > ahead {
+        n = ahead;
+      }
+      for j in 0..n {
+        let from = (step + j) % (ahead + 1);
+        let to = (step + j + 1) % (ahead + 1);
+        run_qwen35_layers(&w, &mut s, &slots[from].next, count + step + j);
+        predict_qwen35(&w, &mut s, &mut slots[to].next);
+      }
+      for j in 0..n {
+        tokens.push(read_token(&slots[(step + j + 1) % (ahead + 1)].next));
+      }
+      if step > 0 {
+        decoded = decoded + n;
+      }
+    }
+  }
+  if text_mode {
+    println!("");
+  }
+  if decoded > 0 {
+    let ms = f64::from(start.elapsed().as_secs_f32()) * 1000.0 / f64::from(decoded);
+    println!("time ms_per_token={};", ms);
+  }
+  println!("time prompt_ms_per_token={};", prompt_ms / f64::from(count));
+  return 0;
+}
+
+fn main(root : Root, args : Vec<String>) -> i32 {
+  let o = parse_options(&args);
+  // The rights of the program that it uses: to open files and to print.
+  let files = root.files;
+  let mut out = root.stdout;
   if o.session {
-    let context = parse_numbers(o.context);
-    return run_session(o.weights, o.tokenizer, o.requests, o.replies, context[0]);
+    let context = parse_numbers(&o.context);
+    return run_session(&files, &o.weights, &o.tokenizer, &o.requests, &o.replies, context[0]);
   }
   let t = if o.has_tokenizer {
-    load_tokenizer(o.tokenizer)
+    load_tokenizer(&files, &o.tokenizer)
   } else {
     no_tokenizer()
   };
   // Text mode prints text. Otherwise the program prints the lines of `reference.py`.
   let text_mode = o.has_tokenizer && !o.lines;
-  let prompt = prompt_ids(&o, &t);
-  let steps_list = parse_numbers(o.steps);
+  let prompt = prompt_ids(&files, &o, &t);
+  let steps_list = parse_numbers(&o.steps);
   let steps = steps_list[0];
   let count = prompt.len();
   assert(steps > 0, "--steps must be at least 1");
 
-  let w = load_weights(o.weights);
+  if weight_file_arch(&files, &o.weights) == 1 {
+    let mut draft = 0;
+    let mut draft_match = MTP_CONTEXT_MATCH;
+    if o.has_draft {
+      let d = parse_numbers(&o.draft);
+      draft = d[0];
+      if d.len() > 1 {
+        draft_match = d[1];
+      }
+    }
+    let runs = if o.has_prompt_runs {
+      parse_numbers(&o.prompt_runs)[0]
+    } else {
+      1
+    };
+    assert(runs >= 1, "--prompt-runs must be at least 1");
+    let mut mtp = 0;
+    let mut mtp_long = 0;
+    let mut mtp_share : f64 = 1.0;
+    if o.has_mtp {
+      let k = parse_numbers(&o.mtp);
+      mtp = k[0];
+      if k.len() > 1 {
+        mtp_long = k[1];
+        mtp_share = MTP_LONGER_SHARE;
+      }
+      if k.len() > 2 {
+        mtp_share = f64::from(k[2]) / 100.0;
+      }
+    }
+    let mtp_vocab = if o.has_mtp_vocab {
+      parse_numbers(&o.mtp_vocab)[0]
+    } else {
+      0
+    };
+    return run_qwen35(&mut out, &files, &o.weights, &t, text_mode, o.chat, o.ignore_eos, &prompt, steps, draft, draft_match, mtp, mtp_long, mtp_share, mtp_vocab, runs);
+  }
+  assert(!o.has_prompt_runs, "--prompt-runs needs a Qwen3.5 or Qwen3.6 file");
+  let w = load_weights(&files, &o.weights);
+  let eos = if o.ignore_eos {
+    -1
+  } else {
+    w.config.eos_token_id
+  };
   let mut s = new_state(&w.config, count + steps);
   for i in 0..count {
     assert(prompt[i] < w.config.vocab_size, "a token of the prompt is not in the vocabulary");
@@ -395,7 +1016,7 @@ fn main(argc : i32, argv : *mut *mut i8) -> i32 {
   if text_mode {
     if !o.chat {
       for i in 0..count {
-        write_token(&t, prompt[i]);
+        write_token(&mut out, &t, prompt[i]);
       }
     }
   } else {
@@ -425,7 +1046,7 @@ fn main(argc : i32, argv : *mut *mut i8) -> i32 {
   // The number of tokens that the loop ran through the model.
   let mut decoded = 0;
   if o.has_draft {
-    decoded = generate_with_drafts(&w, &mut s, &t, text_mode, &prompt, tokens[0], steps, parse_numbers(o.draft)[0], &mut start);
+    decoded = generate_with_drafts(&mut out, &w, &mut s, &t, eos, text_mode, &prompt, tokens[0], steps, parse_numbers(&o.draft)[0], &mut start);
   }
   for step in 0..steps {
     if o.has_draft {
@@ -433,10 +1054,10 @@ fn main(argc : i32, argv : *mut *mut i8) -> i32 {
     }
     let token = tokens[step];
     if text_mode {
-      if is_special(&t, token) || token == w.config.eos_token_id {
+      if ends_text(&t, eos, token) {
         break;
       }
-      write_token(&t, token);
+      write_token(&mut out, &t, token);
     } else {
       println!("step={} token={} logit={};", step, token, read_logit(&s.logits, token));
     }

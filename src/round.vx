@@ -15,6 +15,7 @@
 import core::num;
 import std::nn;
 import qwen::attention;
+import qwen::simd;
 
 /// The largest n of a round.
 const ROUND_MAX : i32 = 16;
@@ -29,7 +30,7 @@ fn vec_attention_groups(pos : i32) -> i32 {
 }
 
 /// The scratch space of `round_attention`, on the CPU.
-fn round_attention_scratch(q_heads : i32) -> Tensor<f32, [?, ?, ?]> {
+pub fn round_attention_scratch(q_heads : i32) -> Tensor<f32, [?, ?, ?]> {
   return Tensor<f32>([q_heads, 128, ROUND_MAX * 132]);
 }
 
@@ -39,7 +40,7 @@ fn round_attention_scratch(q_heads : i32) -> Tensor<f32, [?, ?, ?]> {
 /// `round_attention_scratch`. Up to 4 queries that use the same number of SIMD groups share one
 /// kernel: for 8 queries, pieces of 4 are about 20% faster than one kernel at position 2,000, and 7%
 /// at 8,000, since each query costs the same work in a kernel for more queries.
-fn round_attention(out : &mut Tensor<f32, [?, ?, ?], Memory::HBM>, part : &mut Tensor<f32, [?, ?, ?], Memory::HBM>, q : &Tensor<f32, [?, ?, ?], Memory::HBM>, k_cache : &Tensor<f16, [?, ?, ?], Memory::HBM>, v_cache : &Tensor<f16, [?, ?, ?], Memory::HBM>, start : i32, n : i32, q_heads : i32, kv_heads : i32, head_dim : i32) -> void {
+pub fn round_attention(out : &mut Tensor<f32, [?, ?, ?], Memory::HBM>, part : &mut Tensor<f32, [?, ?, ?], Memory::HBM>, q : &Tensor<f32, [?, ?, ?], Memory::HBM>, k_cache : &Tensor<f16, [?, ?, ?], Memory::HBM>, v_cache : &Tensor<f16, [?, ?, ?], Memory::HBM>, start : i32, n : i32, q_heads : i32, kv_heads : i32, head_dim : i32) -> void {
   assert(n >= 1 && n <= ROUND_MAX && q.extent(0) >= n && out.extent(0) >= n, "round_attention: n must be 1 to ROUND_MAX, and q and out need n rows");
   nn_check_heads(q.extent(1), q.extent(2), q_heads, head_dim);
   nn_check_heads(out.extent(1), out.extent(2), q_heads, head_dim);
@@ -64,7 +65,7 @@ fn round_attention(out : &mut Tensor<f32, [?, ?, ?], Memory::HBM>, part : &mut T
 
 /// `norm_rope_and_store` of src/attention.vx for n tokens at positions start to start + n - 1: q,
 /// k and v are [n, heads, head_dim], and q_out gets [n, q_heads, head_dim].
-fn round_norm_rope_and_store(q_out : &mut Tensor<f32, [?, ?, ?], Memory::HBM>, k_cache : &mut Tensor<f16, [?, ?, ?], Memory::HBM>, v_cache : &mut Tensor<f16, [?, ?, ?], Memory::HBM>, q : &Tensor<f32, [?, ?, ?], Memory::HBM>, k : &Tensor<f32, [?, ?, ?], Memory::HBM>, v : &Tensor<f32, [?, ?, ?], Memory::HBM>, q_norm : &Tensor<bf16, [?], Memory::HBM>, k_norm : &Tensor<bf16, [?], Memory::HBM>, cos : &Tensor<f32, [?, ?], Memory::HBM>, sin : &Tensor<f32, [?, ?], Memory::HBM>, start : i32, n : i32, q_heads : i32, kv_heads : i32, head_dim : i32, eps : f32) -> void {
+pub fn round_norm_rope_and_store(q_out : &mut Tensor<f32, [?, ?, ?], Memory::HBM>, k_cache : &mut Tensor<f16, [?, ?, ?], Memory::HBM>, v_cache : &mut Tensor<f16, [?, ?, ?], Memory::HBM>, q : &Tensor<f32, [?, ?, ?], Memory::HBM>, k : &Tensor<f32, [?, ?, ?], Memory::HBM>, v : &Tensor<f32, [?, ?, ?], Memory::HBM>, q_norm : &Tensor<bf16, [?], Memory::HBM>, k_norm : &Tensor<bf16, [?], Memory::HBM>, cos : &Tensor<f32, [?, ?], Memory::HBM>, sin : &Tensor<f32, [?, ?], Memory::HBM>, start : i32, n : i32, q_heads : i32, kv_heads : i32, head_dim : i32, eps : f32) -> void {
   let half = head_dim / 2;
   assert(n >= 1 && q.extent(0) >= n && k.extent(0) >= n && v.extent(0) >= n && q_out.extent(0) >= n, "round_norm_rope_and_store: q, k, v and q_out need n rows");
   nn_check_heads(q.extent(1), q.extent(2), q_heads, head_dim);
@@ -184,11 +185,11 @@ fn round_attention_parts_1(part : &mut Tensor<f32, [?, ?, ?], Memory::HBM>, q : 
                 if row > last {
                   kept = last;
                 }
-                let k0 = half_at(k_cache, kept, g, d, 0);
-                let k1 = half_at(k_cache, kept, g, d, 1);
-                let k2 = half_at(k_cache, kept, g, d, 2);
-                let k3 = half_at(k_cache, kept, g, d, 3);
-                let mut score0 = lane_sum(k0 * q0_0 + k1 * q0_1 + k2 * q0_2 + k3 * q0_3);
+                let k0 = half4_at(k_cache, kept, g, d, 0);
+                let k1 = half4_at(k_cache, kept, g, d, 1);
+                let k2 = half4_at(k_cache, kept, g, d, 2);
+                let k3 = half4_at(k_cache, kept, g, d, 3);
+                let mut score0 = simd_sum(k0 * q0_0 + k1 * q0_1 + k2 * q0_2 + k3 * q0_3);
                 if row > pos + 0 {
                   score0 = -3.0e38;
                 }
@@ -198,10 +199,10 @@ fn round_attention_parts_1(part : &mut Tensor<f32, [?, ?, ?], Memory::HBM>, q : 
               }
               let mut p0 : f32 = 0.0;
               if c < (pos + 0 + 32) / 32 {
-                let top = big0.max(lane_max(mine0));
+                let top = big0.max(simd_max(mine0));
                 let shrink = (big0 - top).fast_exp();
                 p0 = (mine0 - top).fast_exp();
-                total0 = total0 * shrink + lane_sum(p0);
+                total0 = total0 * shrink + simd_sum(p0);
                 o0_0 = o0_0 * shrink;
                 o0_1 = o0_1 * shrink;
                 o0_2 = o0_2 * shrink;
@@ -214,11 +215,11 @@ fn round_attention_parts_1(part : &mut Tensor<f32, [?, ?, ?], Memory::HBM>, q : 
                 if row > last {
                   kept = last;
                 }
-                let pr0 = lane_value(p0, r);
-                o0_0 = fused(half_at(v_cache, kept, g, d, 0), pr0, o0_0);
-                o0_1 = fused(half_at(v_cache, kept, g, d, 1), pr0, o0_1);
-                o0_2 = fused(half_at(v_cache, kept, g, d, 2), pr0, o0_2);
-                o0_3 = fused(half_at(v_cache, kept, g, d, 3), pr0, o0_3);
+                let pr0 = simd_value(p0, r);
+                o0_0 = fused(half4_at(v_cache, kept, g, d, 0), pr0, o0_0);
+                o0_1 = fused(half4_at(v_cache, kept, g, d, 1), pr0, o0_1);
+                o0_2 = fused(half4_at(v_cache, kept, g, d, 2), pr0, o0_2);
+                o0_3 = fused(half4_at(v_cache, kept, g, d, 3), pr0, o0_3);
               }
               c = c + nwg;
             }
@@ -293,15 +294,15 @@ fn round_attention_parts_2(part : &mut Tensor<f32, [?, ?, ?], Memory::HBM>, q : 
                 if row > last {
                   kept = last;
                 }
-                let k0 = half_at(k_cache, kept, g, d, 0);
-                let k1 = half_at(k_cache, kept, g, d, 1);
-                let k2 = half_at(k_cache, kept, g, d, 2);
-                let k3 = half_at(k_cache, kept, g, d, 3);
-                let mut score0 = lane_sum(k0 * q0_0 + k1 * q0_1 + k2 * q0_2 + k3 * q0_3);
+                let k0 = half4_at(k_cache, kept, g, d, 0);
+                let k1 = half4_at(k_cache, kept, g, d, 1);
+                let k2 = half4_at(k_cache, kept, g, d, 2);
+                let k3 = half4_at(k_cache, kept, g, d, 3);
+                let mut score0 = simd_sum(k0 * q0_0 + k1 * q0_1 + k2 * q0_2 + k3 * q0_3);
                 if row > pos + 0 {
                   score0 = -3.0e38;
                 }
-                let mut score1 = lane_sum(k0 * q1_0 + k1 * q1_1 + k2 * q1_2 + k3 * q1_3);
+                let mut score1 = simd_sum(k0 * q1_0 + k1 * q1_1 + k2 * q1_2 + k3 * q1_3);
                 if row > pos + 1 {
                   score1 = -3.0e38;
                 }
@@ -312,10 +313,10 @@ fn round_attention_parts_2(part : &mut Tensor<f32, [?, ?, ?], Memory::HBM>, q : 
               }
               let mut p0 : f32 = 0.0;
               if c < (pos + 0 + 32) / 32 {
-                let top = big0.max(lane_max(mine0));
+                let top = big0.max(simd_max(mine0));
                 let shrink = (big0 - top).fast_exp();
                 p0 = (mine0 - top).fast_exp();
-                total0 = total0 * shrink + lane_sum(p0);
+                total0 = total0 * shrink + simd_sum(p0);
                 o0_0 = o0_0 * shrink;
                 o0_1 = o0_1 * shrink;
                 o0_2 = o0_2 * shrink;
@@ -324,10 +325,10 @@ fn round_attention_parts_2(part : &mut Tensor<f32, [?, ?, ?], Memory::HBM>, q : 
               }
               let mut p1 : f32 = 0.0;
               if c < (pos + 1 + 32) / 32 {
-                let top = big1.max(lane_max(mine1));
+                let top = big1.max(simd_max(mine1));
                 let shrink = (big1 - top).fast_exp();
                 p1 = (mine1 - top).fast_exp();
-                total1 = total1 * shrink + lane_sum(p1);
+                total1 = total1 * shrink + simd_sum(p1);
                 o1_0 = o1_0 * shrink;
                 o1_1 = o1_1 * shrink;
                 o1_2 = o1_2 * shrink;
@@ -340,16 +341,16 @@ fn round_attention_parts_2(part : &mut Tensor<f32, [?, ?, ?], Memory::HBM>, q : 
                 if row > last {
                   kept = last;
                 }
-                let pr0 = lane_value(p0, r);
-                o0_0 = fused(half_at(v_cache, kept, g, d, 0), pr0, o0_0);
-                o0_1 = fused(half_at(v_cache, kept, g, d, 1), pr0, o0_1);
-                o0_2 = fused(half_at(v_cache, kept, g, d, 2), pr0, o0_2);
-                o0_3 = fused(half_at(v_cache, kept, g, d, 3), pr0, o0_3);
-                let pr1 = lane_value(p1, r);
-                o1_0 = fused(half_at(v_cache, kept, g, d, 0), pr1, o1_0);
-                o1_1 = fused(half_at(v_cache, kept, g, d, 1), pr1, o1_1);
-                o1_2 = fused(half_at(v_cache, kept, g, d, 2), pr1, o1_2);
-                o1_3 = fused(half_at(v_cache, kept, g, d, 3), pr1, o1_3);
+                let pr0 = simd_value(p0, r);
+                o0_0 = fused(half4_at(v_cache, kept, g, d, 0), pr0, o0_0);
+                o0_1 = fused(half4_at(v_cache, kept, g, d, 1), pr0, o0_1);
+                o0_2 = fused(half4_at(v_cache, kept, g, d, 2), pr0, o0_2);
+                o0_3 = fused(half4_at(v_cache, kept, g, d, 3), pr0, o0_3);
+                let pr1 = simd_value(p1, r);
+                o1_0 = fused(half4_at(v_cache, kept, g, d, 0), pr1, o1_0);
+                o1_1 = fused(half4_at(v_cache, kept, g, d, 1), pr1, o1_1);
+                o1_2 = fused(half4_at(v_cache, kept, g, d, 2), pr1, o1_2);
+                o1_3 = fused(half4_at(v_cache, kept, g, d, 3), pr1, o1_3);
               }
               c = c + nwg;
             }
@@ -446,19 +447,19 @@ fn round_attention_parts_3(part : &mut Tensor<f32, [?, ?, ?], Memory::HBM>, q : 
                 if row > last {
                   kept = last;
                 }
-                let k0 = half_at(k_cache, kept, g, d, 0);
-                let k1 = half_at(k_cache, kept, g, d, 1);
-                let k2 = half_at(k_cache, kept, g, d, 2);
-                let k3 = half_at(k_cache, kept, g, d, 3);
-                let mut score0 = lane_sum(k0 * q0_0 + k1 * q0_1 + k2 * q0_2 + k3 * q0_3);
+                let k0 = half4_at(k_cache, kept, g, d, 0);
+                let k1 = half4_at(k_cache, kept, g, d, 1);
+                let k2 = half4_at(k_cache, kept, g, d, 2);
+                let k3 = half4_at(k_cache, kept, g, d, 3);
+                let mut score0 = simd_sum(k0 * q0_0 + k1 * q0_1 + k2 * q0_2 + k3 * q0_3);
                 if row > pos + 0 {
                   score0 = -3.0e38;
                 }
-                let mut score1 = lane_sum(k0 * q1_0 + k1 * q1_1 + k2 * q1_2 + k3 * q1_3);
+                let mut score1 = simd_sum(k0 * q1_0 + k1 * q1_1 + k2 * q1_2 + k3 * q1_3);
                 if row > pos + 1 {
                   score1 = -3.0e38;
                 }
-                let mut score2 = lane_sum(k0 * q2_0 + k1 * q2_1 + k2 * q2_2 + k3 * q2_3);
+                let mut score2 = simd_sum(k0 * q2_0 + k1 * q2_1 + k2 * q2_2 + k3 * q2_3);
                 if row > pos + 2 {
                   score2 = -3.0e38;
                 }
@@ -470,10 +471,10 @@ fn round_attention_parts_3(part : &mut Tensor<f32, [?, ?, ?], Memory::HBM>, q : 
               }
               let mut p0 : f32 = 0.0;
               if c < (pos + 0 + 32) / 32 {
-                let top = big0.max(lane_max(mine0));
+                let top = big0.max(simd_max(mine0));
                 let shrink = (big0 - top).fast_exp();
                 p0 = (mine0 - top).fast_exp();
-                total0 = total0 * shrink + lane_sum(p0);
+                total0 = total0 * shrink + simd_sum(p0);
                 o0_0 = o0_0 * shrink;
                 o0_1 = o0_1 * shrink;
                 o0_2 = o0_2 * shrink;
@@ -482,10 +483,10 @@ fn round_attention_parts_3(part : &mut Tensor<f32, [?, ?, ?], Memory::HBM>, q : 
               }
               let mut p1 : f32 = 0.0;
               if c < (pos + 1 + 32) / 32 {
-                let top = big1.max(lane_max(mine1));
+                let top = big1.max(simd_max(mine1));
                 let shrink = (big1 - top).fast_exp();
                 p1 = (mine1 - top).fast_exp();
-                total1 = total1 * shrink + lane_sum(p1);
+                total1 = total1 * shrink + simd_sum(p1);
                 o1_0 = o1_0 * shrink;
                 o1_1 = o1_1 * shrink;
                 o1_2 = o1_2 * shrink;
@@ -494,10 +495,10 @@ fn round_attention_parts_3(part : &mut Tensor<f32, [?, ?, ?], Memory::HBM>, q : 
               }
               let mut p2 : f32 = 0.0;
               if c < (pos + 2 + 32) / 32 {
-                let top = big2.max(lane_max(mine2));
+                let top = big2.max(simd_max(mine2));
                 let shrink = (big2 - top).fast_exp();
                 p2 = (mine2 - top).fast_exp();
-                total2 = total2 * shrink + lane_sum(p2);
+                total2 = total2 * shrink + simd_sum(p2);
                 o2_0 = o2_0 * shrink;
                 o2_1 = o2_1 * shrink;
                 o2_2 = o2_2 * shrink;
@@ -510,21 +511,21 @@ fn round_attention_parts_3(part : &mut Tensor<f32, [?, ?, ?], Memory::HBM>, q : 
                 if row > last {
                   kept = last;
                 }
-                let pr0 = lane_value(p0, r);
-                o0_0 = fused(half_at(v_cache, kept, g, d, 0), pr0, o0_0);
-                o0_1 = fused(half_at(v_cache, kept, g, d, 1), pr0, o0_1);
-                o0_2 = fused(half_at(v_cache, kept, g, d, 2), pr0, o0_2);
-                o0_3 = fused(half_at(v_cache, kept, g, d, 3), pr0, o0_3);
-                let pr1 = lane_value(p1, r);
-                o1_0 = fused(half_at(v_cache, kept, g, d, 0), pr1, o1_0);
-                o1_1 = fused(half_at(v_cache, kept, g, d, 1), pr1, o1_1);
-                o1_2 = fused(half_at(v_cache, kept, g, d, 2), pr1, o1_2);
-                o1_3 = fused(half_at(v_cache, kept, g, d, 3), pr1, o1_3);
-                let pr2 = lane_value(p2, r);
-                o2_0 = fused(half_at(v_cache, kept, g, d, 0), pr2, o2_0);
-                o2_1 = fused(half_at(v_cache, kept, g, d, 1), pr2, o2_1);
-                o2_2 = fused(half_at(v_cache, kept, g, d, 2), pr2, o2_2);
-                o2_3 = fused(half_at(v_cache, kept, g, d, 3), pr2, o2_3);
+                let pr0 = simd_value(p0, r);
+                o0_0 = fused(half4_at(v_cache, kept, g, d, 0), pr0, o0_0);
+                o0_1 = fused(half4_at(v_cache, kept, g, d, 1), pr0, o0_1);
+                o0_2 = fused(half4_at(v_cache, kept, g, d, 2), pr0, o0_2);
+                o0_3 = fused(half4_at(v_cache, kept, g, d, 3), pr0, o0_3);
+                let pr1 = simd_value(p1, r);
+                o1_0 = fused(half4_at(v_cache, kept, g, d, 0), pr1, o1_0);
+                o1_1 = fused(half4_at(v_cache, kept, g, d, 1), pr1, o1_1);
+                o1_2 = fused(half4_at(v_cache, kept, g, d, 2), pr1, o1_2);
+                o1_3 = fused(half4_at(v_cache, kept, g, d, 3), pr1, o1_3);
+                let pr2 = simd_value(p2, r);
+                o2_0 = fused(half4_at(v_cache, kept, g, d, 0), pr2, o2_0);
+                o2_1 = fused(half4_at(v_cache, kept, g, d, 1), pr2, o2_1);
+                o2_2 = fused(half4_at(v_cache, kept, g, d, 2), pr2, o2_2);
+                o2_3 = fused(half4_at(v_cache, kept, g, d, 3), pr2, o2_3);
               }
               c = c + nwg;
             }
@@ -643,23 +644,23 @@ fn round_attention_parts_4(part : &mut Tensor<f32, [?, ?, ?], Memory::HBM>, q : 
                 if row > last {
                   kept = last;
                 }
-                let k0 = half_at(k_cache, kept, g, d, 0);
-                let k1 = half_at(k_cache, kept, g, d, 1);
-                let k2 = half_at(k_cache, kept, g, d, 2);
-                let k3 = half_at(k_cache, kept, g, d, 3);
-                let mut score0 = lane_sum(k0 * q0_0 + k1 * q0_1 + k2 * q0_2 + k3 * q0_3);
+                let k0 = half4_at(k_cache, kept, g, d, 0);
+                let k1 = half4_at(k_cache, kept, g, d, 1);
+                let k2 = half4_at(k_cache, kept, g, d, 2);
+                let k3 = half4_at(k_cache, kept, g, d, 3);
+                let mut score0 = simd_sum(k0 * q0_0 + k1 * q0_1 + k2 * q0_2 + k3 * q0_3);
                 if row > pos + 0 {
                   score0 = -3.0e38;
                 }
-                let mut score1 = lane_sum(k0 * q1_0 + k1 * q1_1 + k2 * q1_2 + k3 * q1_3);
+                let mut score1 = simd_sum(k0 * q1_0 + k1 * q1_1 + k2 * q1_2 + k3 * q1_3);
                 if row > pos + 1 {
                   score1 = -3.0e38;
                 }
-                let mut score2 = lane_sum(k0 * q2_0 + k1 * q2_1 + k2 * q2_2 + k3 * q2_3);
+                let mut score2 = simd_sum(k0 * q2_0 + k1 * q2_1 + k2 * q2_2 + k3 * q2_3);
                 if row > pos + 2 {
                   score2 = -3.0e38;
                 }
-                let mut score3 = lane_sum(k0 * q3_0 + k1 * q3_1 + k2 * q3_2 + k3 * q3_3);
+                let mut score3 = simd_sum(k0 * q3_0 + k1 * q3_1 + k2 * q3_2 + k3 * q3_3);
                 if row > pos + 3 {
                   score3 = -3.0e38;
                 }
@@ -672,10 +673,10 @@ fn round_attention_parts_4(part : &mut Tensor<f32, [?, ?, ?], Memory::HBM>, q : 
               }
               let mut p0 : f32 = 0.0;
               if c < (pos + 0 + 32) / 32 {
-                let top = big0.max(lane_max(mine0));
+                let top = big0.max(simd_max(mine0));
                 let shrink = (big0 - top).fast_exp();
                 p0 = (mine0 - top).fast_exp();
-                total0 = total0 * shrink + lane_sum(p0);
+                total0 = total0 * shrink + simd_sum(p0);
                 o0_0 = o0_0 * shrink;
                 o0_1 = o0_1 * shrink;
                 o0_2 = o0_2 * shrink;
@@ -684,10 +685,10 @@ fn round_attention_parts_4(part : &mut Tensor<f32, [?, ?, ?], Memory::HBM>, q : 
               }
               let mut p1 : f32 = 0.0;
               if c < (pos + 1 + 32) / 32 {
-                let top = big1.max(lane_max(mine1));
+                let top = big1.max(simd_max(mine1));
                 let shrink = (big1 - top).fast_exp();
                 p1 = (mine1 - top).fast_exp();
-                total1 = total1 * shrink + lane_sum(p1);
+                total1 = total1 * shrink + simd_sum(p1);
                 o1_0 = o1_0 * shrink;
                 o1_1 = o1_1 * shrink;
                 o1_2 = o1_2 * shrink;
@@ -696,10 +697,10 @@ fn round_attention_parts_4(part : &mut Tensor<f32, [?, ?, ?], Memory::HBM>, q : 
               }
               let mut p2 : f32 = 0.0;
               if c < (pos + 2 + 32) / 32 {
-                let top = big2.max(lane_max(mine2));
+                let top = big2.max(simd_max(mine2));
                 let shrink = (big2 - top).fast_exp();
                 p2 = (mine2 - top).fast_exp();
-                total2 = total2 * shrink + lane_sum(p2);
+                total2 = total2 * shrink + simd_sum(p2);
                 o2_0 = o2_0 * shrink;
                 o2_1 = o2_1 * shrink;
                 o2_2 = o2_2 * shrink;
@@ -708,10 +709,10 @@ fn round_attention_parts_4(part : &mut Tensor<f32, [?, ?, ?], Memory::HBM>, q : 
               }
               let mut p3 : f32 = 0.0;
               if c < (pos + 3 + 32) / 32 {
-                let top = big3.max(lane_max(mine3));
+                let top = big3.max(simd_max(mine3));
                 let shrink = (big3 - top).fast_exp();
                 p3 = (mine3 - top).fast_exp();
-                total3 = total3 * shrink + lane_sum(p3);
+                total3 = total3 * shrink + simd_sum(p3);
                 o3_0 = o3_0 * shrink;
                 o3_1 = o3_1 * shrink;
                 o3_2 = o3_2 * shrink;
@@ -724,26 +725,26 @@ fn round_attention_parts_4(part : &mut Tensor<f32, [?, ?, ?], Memory::HBM>, q : 
                 if row > last {
                   kept = last;
                 }
-                let pr0 = lane_value(p0, r);
-                o0_0 = fused(half_at(v_cache, kept, g, d, 0), pr0, o0_0);
-                o0_1 = fused(half_at(v_cache, kept, g, d, 1), pr0, o0_1);
-                o0_2 = fused(half_at(v_cache, kept, g, d, 2), pr0, o0_2);
-                o0_3 = fused(half_at(v_cache, kept, g, d, 3), pr0, o0_3);
-                let pr1 = lane_value(p1, r);
-                o1_0 = fused(half_at(v_cache, kept, g, d, 0), pr1, o1_0);
-                o1_1 = fused(half_at(v_cache, kept, g, d, 1), pr1, o1_1);
-                o1_2 = fused(half_at(v_cache, kept, g, d, 2), pr1, o1_2);
-                o1_3 = fused(half_at(v_cache, kept, g, d, 3), pr1, o1_3);
-                let pr2 = lane_value(p2, r);
-                o2_0 = fused(half_at(v_cache, kept, g, d, 0), pr2, o2_0);
-                o2_1 = fused(half_at(v_cache, kept, g, d, 1), pr2, o2_1);
-                o2_2 = fused(half_at(v_cache, kept, g, d, 2), pr2, o2_2);
-                o2_3 = fused(half_at(v_cache, kept, g, d, 3), pr2, o2_3);
-                let pr3 = lane_value(p3, r);
-                o3_0 = fused(half_at(v_cache, kept, g, d, 0), pr3, o3_0);
-                o3_1 = fused(half_at(v_cache, kept, g, d, 1), pr3, o3_1);
-                o3_2 = fused(half_at(v_cache, kept, g, d, 2), pr3, o3_2);
-                o3_3 = fused(half_at(v_cache, kept, g, d, 3), pr3, o3_3);
+                let pr0 = simd_value(p0, r);
+                o0_0 = fused(half4_at(v_cache, kept, g, d, 0), pr0, o0_0);
+                o0_1 = fused(half4_at(v_cache, kept, g, d, 1), pr0, o0_1);
+                o0_2 = fused(half4_at(v_cache, kept, g, d, 2), pr0, o0_2);
+                o0_3 = fused(half4_at(v_cache, kept, g, d, 3), pr0, o0_3);
+                let pr1 = simd_value(p1, r);
+                o1_0 = fused(half4_at(v_cache, kept, g, d, 0), pr1, o1_0);
+                o1_1 = fused(half4_at(v_cache, kept, g, d, 1), pr1, o1_1);
+                o1_2 = fused(half4_at(v_cache, kept, g, d, 2), pr1, o1_2);
+                o1_3 = fused(half4_at(v_cache, kept, g, d, 3), pr1, o1_3);
+                let pr2 = simd_value(p2, r);
+                o2_0 = fused(half4_at(v_cache, kept, g, d, 0), pr2, o2_0);
+                o2_1 = fused(half4_at(v_cache, kept, g, d, 1), pr2, o2_1);
+                o2_2 = fused(half4_at(v_cache, kept, g, d, 2), pr2, o2_2);
+                o2_3 = fused(half4_at(v_cache, kept, g, d, 3), pr2, o2_3);
+                let pr3 = simd_value(p3, r);
+                o3_0 = fused(half4_at(v_cache, kept, g, d, 0), pr3, o3_0);
+                o3_1 = fused(half4_at(v_cache, kept, g, d, 1), pr3, o3_1);
+                o3_2 = fused(half4_at(v_cache, kept, g, d, 2), pr3, o3_2);
+                o3_3 = fused(half4_at(v_cache, kept, g, d, 3), pr3, o3_3);
               }
               c = c + nwg;
             }
@@ -884,27 +885,27 @@ fn round_attention_parts_5(part : &mut Tensor<f32, [?, ?, ?], Memory::HBM>, q : 
                 if row > last {
                   kept = last;
                 }
-                let k0 = half_at(k_cache, kept, g, d, 0);
-                let k1 = half_at(k_cache, kept, g, d, 1);
-                let k2 = half_at(k_cache, kept, g, d, 2);
-                let k3 = half_at(k_cache, kept, g, d, 3);
-                let mut score0 = lane_sum(k0 * q0_0 + k1 * q0_1 + k2 * q0_2 + k3 * q0_3);
+                let k0 = half4_at(k_cache, kept, g, d, 0);
+                let k1 = half4_at(k_cache, kept, g, d, 1);
+                let k2 = half4_at(k_cache, kept, g, d, 2);
+                let k3 = half4_at(k_cache, kept, g, d, 3);
+                let mut score0 = simd_sum(k0 * q0_0 + k1 * q0_1 + k2 * q0_2 + k3 * q0_3);
                 if row > pos + 0 {
                   score0 = -3.0e38;
                 }
-                let mut score1 = lane_sum(k0 * q1_0 + k1 * q1_1 + k2 * q1_2 + k3 * q1_3);
+                let mut score1 = simd_sum(k0 * q1_0 + k1 * q1_1 + k2 * q1_2 + k3 * q1_3);
                 if row > pos + 1 {
                   score1 = -3.0e38;
                 }
-                let mut score2 = lane_sum(k0 * q2_0 + k1 * q2_1 + k2 * q2_2 + k3 * q2_3);
+                let mut score2 = simd_sum(k0 * q2_0 + k1 * q2_1 + k2 * q2_2 + k3 * q2_3);
                 if row > pos + 2 {
                   score2 = -3.0e38;
                 }
-                let mut score3 = lane_sum(k0 * q3_0 + k1 * q3_1 + k2 * q3_2 + k3 * q3_3);
+                let mut score3 = simd_sum(k0 * q3_0 + k1 * q3_1 + k2 * q3_2 + k3 * q3_3);
                 if row > pos + 3 {
                   score3 = -3.0e38;
                 }
-                let mut score4 = lane_sum(k0 * q4_0 + k1 * q4_1 + k2 * q4_2 + k3 * q4_3);
+                let mut score4 = simd_sum(k0 * q4_0 + k1 * q4_1 + k2 * q4_2 + k3 * q4_3);
                 if row > pos + 4 {
                   score4 = -3.0e38;
                 }
@@ -918,10 +919,10 @@ fn round_attention_parts_5(part : &mut Tensor<f32, [?, ?, ?], Memory::HBM>, q : 
               }
               let mut p0 : f32 = 0.0;
               if c < (pos + 0 + 32) / 32 {
-                let top = big0.max(lane_max(mine0));
+                let top = big0.max(simd_max(mine0));
                 let shrink = (big0 - top).fast_exp();
                 p0 = (mine0 - top).fast_exp();
-                total0 = total0 * shrink + lane_sum(p0);
+                total0 = total0 * shrink + simd_sum(p0);
                 o0_0 = o0_0 * shrink;
                 o0_1 = o0_1 * shrink;
                 o0_2 = o0_2 * shrink;
@@ -930,10 +931,10 @@ fn round_attention_parts_5(part : &mut Tensor<f32, [?, ?, ?], Memory::HBM>, q : 
               }
               let mut p1 : f32 = 0.0;
               if c < (pos + 1 + 32) / 32 {
-                let top = big1.max(lane_max(mine1));
+                let top = big1.max(simd_max(mine1));
                 let shrink = (big1 - top).fast_exp();
                 p1 = (mine1 - top).fast_exp();
-                total1 = total1 * shrink + lane_sum(p1);
+                total1 = total1 * shrink + simd_sum(p1);
                 o1_0 = o1_0 * shrink;
                 o1_1 = o1_1 * shrink;
                 o1_2 = o1_2 * shrink;
@@ -942,10 +943,10 @@ fn round_attention_parts_5(part : &mut Tensor<f32, [?, ?, ?], Memory::HBM>, q : 
               }
               let mut p2 : f32 = 0.0;
               if c < (pos + 2 + 32) / 32 {
-                let top = big2.max(lane_max(mine2));
+                let top = big2.max(simd_max(mine2));
                 let shrink = (big2 - top).fast_exp();
                 p2 = (mine2 - top).fast_exp();
-                total2 = total2 * shrink + lane_sum(p2);
+                total2 = total2 * shrink + simd_sum(p2);
                 o2_0 = o2_0 * shrink;
                 o2_1 = o2_1 * shrink;
                 o2_2 = o2_2 * shrink;
@@ -954,10 +955,10 @@ fn round_attention_parts_5(part : &mut Tensor<f32, [?, ?, ?], Memory::HBM>, q : 
               }
               let mut p3 : f32 = 0.0;
               if c < (pos + 3 + 32) / 32 {
-                let top = big3.max(lane_max(mine3));
+                let top = big3.max(simd_max(mine3));
                 let shrink = (big3 - top).fast_exp();
                 p3 = (mine3 - top).fast_exp();
-                total3 = total3 * shrink + lane_sum(p3);
+                total3 = total3 * shrink + simd_sum(p3);
                 o3_0 = o3_0 * shrink;
                 o3_1 = o3_1 * shrink;
                 o3_2 = o3_2 * shrink;
@@ -966,10 +967,10 @@ fn round_attention_parts_5(part : &mut Tensor<f32, [?, ?, ?], Memory::HBM>, q : 
               }
               let mut p4 : f32 = 0.0;
               if c < (pos + 4 + 32) / 32 {
-                let top = big4.max(lane_max(mine4));
+                let top = big4.max(simd_max(mine4));
                 let shrink = (big4 - top).fast_exp();
                 p4 = (mine4 - top).fast_exp();
-                total4 = total4 * shrink + lane_sum(p4);
+                total4 = total4 * shrink + simd_sum(p4);
                 o4_0 = o4_0 * shrink;
                 o4_1 = o4_1 * shrink;
                 o4_2 = o4_2 * shrink;
@@ -982,31 +983,31 @@ fn round_attention_parts_5(part : &mut Tensor<f32, [?, ?, ?], Memory::HBM>, q : 
                 if row > last {
                   kept = last;
                 }
-                let pr0 = lane_value(p0, r);
-                o0_0 = fused(half_at(v_cache, kept, g, d, 0), pr0, o0_0);
-                o0_1 = fused(half_at(v_cache, kept, g, d, 1), pr0, o0_1);
-                o0_2 = fused(half_at(v_cache, kept, g, d, 2), pr0, o0_2);
-                o0_3 = fused(half_at(v_cache, kept, g, d, 3), pr0, o0_3);
-                let pr1 = lane_value(p1, r);
-                o1_0 = fused(half_at(v_cache, kept, g, d, 0), pr1, o1_0);
-                o1_1 = fused(half_at(v_cache, kept, g, d, 1), pr1, o1_1);
-                o1_2 = fused(half_at(v_cache, kept, g, d, 2), pr1, o1_2);
-                o1_3 = fused(half_at(v_cache, kept, g, d, 3), pr1, o1_3);
-                let pr2 = lane_value(p2, r);
-                o2_0 = fused(half_at(v_cache, kept, g, d, 0), pr2, o2_0);
-                o2_1 = fused(half_at(v_cache, kept, g, d, 1), pr2, o2_1);
-                o2_2 = fused(half_at(v_cache, kept, g, d, 2), pr2, o2_2);
-                o2_3 = fused(half_at(v_cache, kept, g, d, 3), pr2, o2_3);
-                let pr3 = lane_value(p3, r);
-                o3_0 = fused(half_at(v_cache, kept, g, d, 0), pr3, o3_0);
-                o3_1 = fused(half_at(v_cache, kept, g, d, 1), pr3, o3_1);
-                o3_2 = fused(half_at(v_cache, kept, g, d, 2), pr3, o3_2);
-                o3_3 = fused(half_at(v_cache, kept, g, d, 3), pr3, o3_3);
-                let pr4 = lane_value(p4, r);
-                o4_0 = fused(half_at(v_cache, kept, g, d, 0), pr4, o4_0);
-                o4_1 = fused(half_at(v_cache, kept, g, d, 1), pr4, o4_1);
-                o4_2 = fused(half_at(v_cache, kept, g, d, 2), pr4, o4_2);
-                o4_3 = fused(half_at(v_cache, kept, g, d, 3), pr4, o4_3);
+                let pr0 = simd_value(p0, r);
+                o0_0 = fused(half4_at(v_cache, kept, g, d, 0), pr0, o0_0);
+                o0_1 = fused(half4_at(v_cache, kept, g, d, 1), pr0, o0_1);
+                o0_2 = fused(half4_at(v_cache, kept, g, d, 2), pr0, o0_2);
+                o0_3 = fused(half4_at(v_cache, kept, g, d, 3), pr0, o0_3);
+                let pr1 = simd_value(p1, r);
+                o1_0 = fused(half4_at(v_cache, kept, g, d, 0), pr1, o1_0);
+                o1_1 = fused(half4_at(v_cache, kept, g, d, 1), pr1, o1_1);
+                o1_2 = fused(half4_at(v_cache, kept, g, d, 2), pr1, o1_2);
+                o1_3 = fused(half4_at(v_cache, kept, g, d, 3), pr1, o1_3);
+                let pr2 = simd_value(p2, r);
+                o2_0 = fused(half4_at(v_cache, kept, g, d, 0), pr2, o2_0);
+                o2_1 = fused(half4_at(v_cache, kept, g, d, 1), pr2, o2_1);
+                o2_2 = fused(half4_at(v_cache, kept, g, d, 2), pr2, o2_2);
+                o2_3 = fused(half4_at(v_cache, kept, g, d, 3), pr2, o2_3);
+                let pr3 = simd_value(p3, r);
+                o3_0 = fused(half4_at(v_cache, kept, g, d, 0), pr3, o3_0);
+                o3_1 = fused(half4_at(v_cache, kept, g, d, 1), pr3, o3_1);
+                o3_2 = fused(half4_at(v_cache, kept, g, d, 2), pr3, o3_2);
+                o3_3 = fused(half4_at(v_cache, kept, g, d, 3), pr3, o3_3);
+                let pr4 = simd_value(p4, r);
+                o4_0 = fused(half4_at(v_cache, kept, g, d, 0), pr4, o4_0);
+                o4_1 = fused(half4_at(v_cache, kept, g, d, 1), pr4, o4_1);
+                o4_2 = fused(half4_at(v_cache, kept, g, d, 2), pr4, o4_2);
+                o4_3 = fused(half4_at(v_cache, kept, g, d, 3), pr4, o4_3);
               }
               c = c + nwg;
             }
@@ -1169,31 +1170,31 @@ fn round_attention_parts_6(part : &mut Tensor<f32, [?, ?, ?], Memory::HBM>, q : 
                 if row > last {
                   kept = last;
                 }
-                let k0 = half_at(k_cache, kept, g, d, 0);
-                let k1 = half_at(k_cache, kept, g, d, 1);
-                let k2 = half_at(k_cache, kept, g, d, 2);
-                let k3 = half_at(k_cache, kept, g, d, 3);
-                let mut score0 = lane_sum(k0 * q0_0 + k1 * q0_1 + k2 * q0_2 + k3 * q0_3);
+                let k0 = half4_at(k_cache, kept, g, d, 0);
+                let k1 = half4_at(k_cache, kept, g, d, 1);
+                let k2 = half4_at(k_cache, kept, g, d, 2);
+                let k3 = half4_at(k_cache, kept, g, d, 3);
+                let mut score0 = simd_sum(k0 * q0_0 + k1 * q0_1 + k2 * q0_2 + k3 * q0_3);
                 if row > pos + 0 {
                   score0 = -3.0e38;
                 }
-                let mut score1 = lane_sum(k0 * q1_0 + k1 * q1_1 + k2 * q1_2 + k3 * q1_3);
+                let mut score1 = simd_sum(k0 * q1_0 + k1 * q1_1 + k2 * q1_2 + k3 * q1_3);
                 if row > pos + 1 {
                   score1 = -3.0e38;
                 }
-                let mut score2 = lane_sum(k0 * q2_0 + k1 * q2_1 + k2 * q2_2 + k3 * q2_3);
+                let mut score2 = simd_sum(k0 * q2_0 + k1 * q2_1 + k2 * q2_2 + k3 * q2_3);
                 if row > pos + 2 {
                   score2 = -3.0e38;
                 }
-                let mut score3 = lane_sum(k0 * q3_0 + k1 * q3_1 + k2 * q3_2 + k3 * q3_3);
+                let mut score3 = simd_sum(k0 * q3_0 + k1 * q3_1 + k2 * q3_2 + k3 * q3_3);
                 if row > pos + 3 {
                   score3 = -3.0e38;
                 }
-                let mut score4 = lane_sum(k0 * q4_0 + k1 * q4_1 + k2 * q4_2 + k3 * q4_3);
+                let mut score4 = simd_sum(k0 * q4_0 + k1 * q4_1 + k2 * q4_2 + k3 * q4_3);
                 if row > pos + 4 {
                   score4 = -3.0e38;
                 }
-                let mut score5 = lane_sum(k0 * q5_0 + k1 * q5_1 + k2 * q5_2 + k3 * q5_3);
+                let mut score5 = simd_sum(k0 * q5_0 + k1 * q5_1 + k2 * q5_2 + k3 * q5_3);
                 if row > pos + 5 {
                   score5 = -3.0e38;
                 }
@@ -1208,10 +1209,10 @@ fn round_attention_parts_6(part : &mut Tensor<f32, [?, ?, ?], Memory::HBM>, q : 
               }
               let mut p0 : f32 = 0.0;
               if c < (pos + 0 + 32) / 32 {
-                let top = big0.max(lane_max(mine0));
+                let top = big0.max(simd_max(mine0));
                 let shrink = (big0 - top).fast_exp();
                 p0 = (mine0 - top).fast_exp();
-                total0 = total0 * shrink + lane_sum(p0);
+                total0 = total0 * shrink + simd_sum(p0);
                 o0_0 = o0_0 * shrink;
                 o0_1 = o0_1 * shrink;
                 o0_2 = o0_2 * shrink;
@@ -1220,10 +1221,10 @@ fn round_attention_parts_6(part : &mut Tensor<f32, [?, ?, ?], Memory::HBM>, q : 
               }
               let mut p1 : f32 = 0.0;
               if c < (pos + 1 + 32) / 32 {
-                let top = big1.max(lane_max(mine1));
+                let top = big1.max(simd_max(mine1));
                 let shrink = (big1 - top).fast_exp();
                 p1 = (mine1 - top).fast_exp();
-                total1 = total1 * shrink + lane_sum(p1);
+                total1 = total1 * shrink + simd_sum(p1);
                 o1_0 = o1_0 * shrink;
                 o1_1 = o1_1 * shrink;
                 o1_2 = o1_2 * shrink;
@@ -1232,10 +1233,10 @@ fn round_attention_parts_6(part : &mut Tensor<f32, [?, ?, ?], Memory::HBM>, q : 
               }
               let mut p2 : f32 = 0.0;
               if c < (pos + 2 + 32) / 32 {
-                let top = big2.max(lane_max(mine2));
+                let top = big2.max(simd_max(mine2));
                 let shrink = (big2 - top).fast_exp();
                 p2 = (mine2 - top).fast_exp();
-                total2 = total2 * shrink + lane_sum(p2);
+                total2 = total2 * shrink + simd_sum(p2);
                 o2_0 = o2_0 * shrink;
                 o2_1 = o2_1 * shrink;
                 o2_2 = o2_2 * shrink;
@@ -1244,10 +1245,10 @@ fn round_attention_parts_6(part : &mut Tensor<f32, [?, ?, ?], Memory::HBM>, q : 
               }
               let mut p3 : f32 = 0.0;
               if c < (pos + 3 + 32) / 32 {
-                let top = big3.max(lane_max(mine3));
+                let top = big3.max(simd_max(mine3));
                 let shrink = (big3 - top).fast_exp();
                 p3 = (mine3 - top).fast_exp();
-                total3 = total3 * shrink + lane_sum(p3);
+                total3 = total3 * shrink + simd_sum(p3);
                 o3_0 = o3_0 * shrink;
                 o3_1 = o3_1 * shrink;
                 o3_2 = o3_2 * shrink;
@@ -1256,10 +1257,10 @@ fn round_attention_parts_6(part : &mut Tensor<f32, [?, ?, ?], Memory::HBM>, q : 
               }
               let mut p4 : f32 = 0.0;
               if c < (pos + 4 + 32) / 32 {
-                let top = big4.max(lane_max(mine4));
+                let top = big4.max(simd_max(mine4));
                 let shrink = (big4 - top).fast_exp();
                 p4 = (mine4 - top).fast_exp();
-                total4 = total4 * shrink + lane_sum(p4);
+                total4 = total4 * shrink + simd_sum(p4);
                 o4_0 = o4_0 * shrink;
                 o4_1 = o4_1 * shrink;
                 o4_2 = o4_2 * shrink;
@@ -1268,10 +1269,10 @@ fn round_attention_parts_6(part : &mut Tensor<f32, [?, ?, ?], Memory::HBM>, q : 
               }
               let mut p5 : f32 = 0.0;
               if c < (pos + 5 + 32) / 32 {
-                let top = big5.max(lane_max(mine5));
+                let top = big5.max(simd_max(mine5));
                 let shrink = (big5 - top).fast_exp();
                 p5 = (mine5 - top).fast_exp();
-                total5 = total5 * shrink + lane_sum(p5);
+                total5 = total5 * shrink + simd_sum(p5);
                 o5_0 = o5_0 * shrink;
                 o5_1 = o5_1 * shrink;
                 o5_2 = o5_2 * shrink;
@@ -1284,36 +1285,36 @@ fn round_attention_parts_6(part : &mut Tensor<f32, [?, ?, ?], Memory::HBM>, q : 
                 if row > last {
                   kept = last;
                 }
-                let pr0 = lane_value(p0, r);
-                o0_0 = fused(half_at(v_cache, kept, g, d, 0), pr0, o0_0);
-                o0_1 = fused(half_at(v_cache, kept, g, d, 1), pr0, o0_1);
-                o0_2 = fused(half_at(v_cache, kept, g, d, 2), pr0, o0_2);
-                o0_3 = fused(half_at(v_cache, kept, g, d, 3), pr0, o0_3);
-                let pr1 = lane_value(p1, r);
-                o1_0 = fused(half_at(v_cache, kept, g, d, 0), pr1, o1_0);
-                o1_1 = fused(half_at(v_cache, kept, g, d, 1), pr1, o1_1);
-                o1_2 = fused(half_at(v_cache, kept, g, d, 2), pr1, o1_2);
-                o1_3 = fused(half_at(v_cache, kept, g, d, 3), pr1, o1_3);
-                let pr2 = lane_value(p2, r);
-                o2_0 = fused(half_at(v_cache, kept, g, d, 0), pr2, o2_0);
-                o2_1 = fused(half_at(v_cache, kept, g, d, 1), pr2, o2_1);
-                o2_2 = fused(half_at(v_cache, kept, g, d, 2), pr2, o2_2);
-                o2_3 = fused(half_at(v_cache, kept, g, d, 3), pr2, o2_3);
-                let pr3 = lane_value(p3, r);
-                o3_0 = fused(half_at(v_cache, kept, g, d, 0), pr3, o3_0);
-                o3_1 = fused(half_at(v_cache, kept, g, d, 1), pr3, o3_1);
-                o3_2 = fused(half_at(v_cache, kept, g, d, 2), pr3, o3_2);
-                o3_3 = fused(half_at(v_cache, kept, g, d, 3), pr3, o3_3);
-                let pr4 = lane_value(p4, r);
-                o4_0 = fused(half_at(v_cache, kept, g, d, 0), pr4, o4_0);
-                o4_1 = fused(half_at(v_cache, kept, g, d, 1), pr4, o4_1);
-                o4_2 = fused(half_at(v_cache, kept, g, d, 2), pr4, o4_2);
-                o4_3 = fused(half_at(v_cache, kept, g, d, 3), pr4, o4_3);
-                let pr5 = lane_value(p5, r);
-                o5_0 = fused(half_at(v_cache, kept, g, d, 0), pr5, o5_0);
-                o5_1 = fused(half_at(v_cache, kept, g, d, 1), pr5, o5_1);
-                o5_2 = fused(half_at(v_cache, kept, g, d, 2), pr5, o5_2);
-                o5_3 = fused(half_at(v_cache, kept, g, d, 3), pr5, o5_3);
+                let pr0 = simd_value(p0, r);
+                o0_0 = fused(half4_at(v_cache, kept, g, d, 0), pr0, o0_0);
+                o0_1 = fused(half4_at(v_cache, kept, g, d, 1), pr0, o0_1);
+                o0_2 = fused(half4_at(v_cache, kept, g, d, 2), pr0, o0_2);
+                o0_3 = fused(half4_at(v_cache, kept, g, d, 3), pr0, o0_3);
+                let pr1 = simd_value(p1, r);
+                o1_0 = fused(half4_at(v_cache, kept, g, d, 0), pr1, o1_0);
+                o1_1 = fused(half4_at(v_cache, kept, g, d, 1), pr1, o1_1);
+                o1_2 = fused(half4_at(v_cache, kept, g, d, 2), pr1, o1_2);
+                o1_3 = fused(half4_at(v_cache, kept, g, d, 3), pr1, o1_3);
+                let pr2 = simd_value(p2, r);
+                o2_0 = fused(half4_at(v_cache, kept, g, d, 0), pr2, o2_0);
+                o2_1 = fused(half4_at(v_cache, kept, g, d, 1), pr2, o2_1);
+                o2_2 = fused(half4_at(v_cache, kept, g, d, 2), pr2, o2_2);
+                o2_3 = fused(half4_at(v_cache, kept, g, d, 3), pr2, o2_3);
+                let pr3 = simd_value(p3, r);
+                o3_0 = fused(half4_at(v_cache, kept, g, d, 0), pr3, o3_0);
+                o3_1 = fused(half4_at(v_cache, kept, g, d, 1), pr3, o3_1);
+                o3_2 = fused(half4_at(v_cache, kept, g, d, 2), pr3, o3_2);
+                o3_3 = fused(half4_at(v_cache, kept, g, d, 3), pr3, o3_3);
+                let pr4 = simd_value(p4, r);
+                o4_0 = fused(half4_at(v_cache, kept, g, d, 0), pr4, o4_0);
+                o4_1 = fused(half4_at(v_cache, kept, g, d, 1), pr4, o4_1);
+                o4_2 = fused(half4_at(v_cache, kept, g, d, 2), pr4, o4_2);
+                o4_3 = fused(half4_at(v_cache, kept, g, d, 3), pr4, o4_3);
+                let pr5 = simd_value(p5, r);
+                o5_0 = fused(half4_at(v_cache, kept, g, d, 0), pr5, o5_0);
+                o5_1 = fused(half4_at(v_cache, kept, g, d, 1), pr5, o5_1);
+                o5_2 = fused(half4_at(v_cache, kept, g, d, 2), pr5, o5_2);
+                o5_3 = fused(half4_at(v_cache, kept, g, d, 3), pr5, o5_3);
               }
               c = c + nwg;
             }
@@ -1498,35 +1499,35 @@ fn round_attention_parts_7(part : &mut Tensor<f32, [?, ?, ?], Memory::HBM>, q : 
                 if row > last {
                   kept = last;
                 }
-                let k0 = half_at(k_cache, kept, g, d, 0);
-                let k1 = half_at(k_cache, kept, g, d, 1);
-                let k2 = half_at(k_cache, kept, g, d, 2);
-                let k3 = half_at(k_cache, kept, g, d, 3);
-                let mut score0 = lane_sum(k0 * q0_0 + k1 * q0_1 + k2 * q0_2 + k3 * q0_3);
+                let k0 = half4_at(k_cache, kept, g, d, 0);
+                let k1 = half4_at(k_cache, kept, g, d, 1);
+                let k2 = half4_at(k_cache, kept, g, d, 2);
+                let k3 = half4_at(k_cache, kept, g, d, 3);
+                let mut score0 = simd_sum(k0 * q0_0 + k1 * q0_1 + k2 * q0_2 + k3 * q0_3);
                 if row > pos + 0 {
                   score0 = -3.0e38;
                 }
-                let mut score1 = lane_sum(k0 * q1_0 + k1 * q1_1 + k2 * q1_2 + k3 * q1_3);
+                let mut score1 = simd_sum(k0 * q1_0 + k1 * q1_1 + k2 * q1_2 + k3 * q1_3);
                 if row > pos + 1 {
                   score1 = -3.0e38;
                 }
-                let mut score2 = lane_sum(k0 * q2_0 + k1 * q2_1 + k2 * q2_2 + k3 * q2_3);
+                let mut score2 = simd_sum(k0 * q2_0 + k1 * q2_1 + k2 * q2_2 + k3 * q2_3);
                 if row > pos + 2 {
                   score2 = -3.0e38;
                 }
-                let mut score3 = lane_sum(k0 * q3_0 + k1 * q3_1 + k2 * q3_2 + k3 * q3_3);
+                let mut score3 = simd_sum(k0 * q3_0 + k1 * q3_1 + k2 * q3_2 + k3 * q3_3);
                 if row > pos + 3 {
                   score3 = -3.0e38;
                 }
-                let mut score4 = lane_sum(k0 * q4_0 + k1 * q4_1 + k2 * q4_2 + k3 * q4_3);
+                let mut score4 = simd_sum(k0 * q4_0 + k1 * q4_1 + k2 * q4_2 + k3 * q4_3);
                 if row > pos + 4 {
                   score4 = -3.0e38;
                 }
-                let mut score5 = lane_sum(k0 * q5_0 + k1 * q5_1 + k2 * q5_2 + k3 * q5_3);
+                let mut score5 = simd_sum(k0 * q5_0 + k1 * q5_1 + k2 * q5_2 + k3 * q5_3);
                 if row > pos + 5 {
                   score5 = -3.0e38;
                 }
-                let mut score6 = lane_sum(k0 * q6_0 + k1 * q6_1 + k2 * q6_2 + k3 * q6_3);
+                let mut score6 = simd_sum(k0 * q6_0 + k1 * q6_1 + k2 * q6_2 + k3 * q6_3);
                 if row > pos + 6 {
                   score6 = -3.0e38;
                 }
@@ -1542,10 +1543,10 @@ fn round_attention_parts_7(part : &mut Tensor<f32, [?, ?, ?], Memory::HBM>, q : 
               }
               let mut p0 : f32 = 0.0;
               if c < (pos + 0 + 32) / 32 {
-                let top = big0.max(lane_max(mine0));
+                let top = big0.max(simd_max(mine0));
                 let shrink = (big0 - top).fast_exp();
                 p0 = (mine0 - top).fast_exp();
-                total0 = total0 * shrink + lane_sum(p0);
+                total0 = total0 * shrink + simd_sum(p0);
                 o0_0 = o0_0 * shrink;
                 o0_1 = o0_1 * shrink;
                 o0_2 = o0_2 * shrink;
@@ -1554,10 +1555,10 @@ fn round_attention_parts_7(part : &mut Tensor<f32, [?, ?, ?], Memory::HBM>, q : 
               }
               let mut p1 : f32 = 0.0;
               if c < (pos + 1 + 32) / 32 {
-                let top = big1.max(lane_max(mine1));
+                let top = big1.max(simd_max(mine1));
                 let shrink = (big1 - top).fast_exp();
                 p1 = (mine1 - top).fast_exp();
-                total1 = total1 * shrink + lane_sum(p1);
+                total1 = total1 * shrink + simd_sum(p1);
                 o1_0 = o1_0 * shrink;
                 o1_1 = o1_1 * shrink;
                 o1_2 = o1_2 * shrink;
@@ -1566,10 +1567,10 @@ fn round_attention_parts_7(part : &mut Tensor<f32, [?, ?, ?], Memory::HBM>, q : 
               }
               let mut p2 : f32 = 0.0;
               if c < (pos + 2 + 32) / 32 {
-                let top = big2.max(lane_max(mine2));
+                let top = big2.max(simd_max(mine2));
                 let shrink = (big2 - top).fast_exp();
                 p2 = (mine2 - top).fast_exp();
-                total2 = total2 * shrink + lane_sum(p2);
+                total2 = total2 * shrink + simd_sum(p2);
                 o2_0 = o2_0 * shrink;
                 o2_1 = o2_1 * shrink;
                 o2_2 = o2_2 * shrink;
@@ -1578,10 +1579,10 @@ fn round_attention_parts_7(part : &mut Tensor<f32, [?, ?, ?], Memory::HBM>, q : 
               }
               let mut p3 : f32 = 0.0;
               if c < (pos + 3 + 32) / 32 {
-                let top = big3.max(lane_max(mine3));
+                let top = big3.max(simd_max(mine3));
                 let shrink = (big3 - top).fast_exp();
                 p3 = (mine3 - top).fast_exp();
-                total3 = total3 * shrink + lane_sum(p3);
+                total3 = total3 * shrink + simd_sum(p3);
                 o3_0 = o3_0 * shrink;
                 o3_1 = o3_1 * shrink;
                 o3_2 = o3_2 * shrink;
@@ -1590,10 +1591,10 @@ fn round_attention_parts_7(part : &mut Tensor<f32, [?, ?, ?], Memory::HBM>, q : 
               }
               let mut p4 : f32 = 0.0;
               if c < (pos + 4 + 32) / 32 {
-                let top = big4.max(lane_max(mine4));
+                let top = big4.max(simd_max(mine4));
                 let shrink = (big4 - top).fast_exp();
                 p4 = (mine4 - top).fast_exp();
-                total4 = total4 * shrink + lane_sum(p4);
+                total4 = total4 * shrink + simd_sum(p4);
                 o4_0 = o4_0 * shrink;
                 o4_1 = o4_1 * shrink;
                 o4_2 = o4_2 * shrink;
@@ -1602,10 +1603,10 @@ fn round_attention_parts_7(part : &mut Tensor<f32, [?, ?, ?], Memory::HBM>, q : 
               }
               let mut p5 : f32 = 0.0;
               if c < (pos + 5 + 32) / 32 {
-                let top = big5.max(lane_max(mine5));
+                let top = big5.max(simd_max(mine5));
                 let shrink = (big5 - top).fast_exp();
                 p5 = (mine5 - top).fast_exp();
-                total5 = total5 * shrink + lane_sum(p5);
+                total5 = total5 * shrink + simd_sum(p5);
                 o5_0 = o5_0 * shrink;
                 o5_1 = o5_1 * shrink;
                 o5_2 = o5_2 * shrink;
@@ -1614,10 +1615,10 @@ fn round_attention_parts_7(part : &mut Tensor<f32, [?, ?, ?], Memory::HBM>, q : 
               }
               let mut p6 : f32 = 0.0;
               if c < (pos + 6 + 32) / 32 {
-                let top = big6.max(lane_max(mine6));
+                let top = big6.max(simd_max(mine6));
                 let shrink = (big6 - top).fast_exp();
                 p6 = (mine6 - top).fast_exp();
-                total6 = total6 * shrink + lane_sum(p6);
+                total6 = total6 * shrink + simd_sum(p6);
                 o6_0 = o6_0 * shrink;
                 o6_1 = o6_1 * shrink;
                 o6_2 = o6_2 * shrink;
@@ -1630,41 +1631,41 @@ fn round_attention_parts_7(part : &mut Tensor<f32, [?, ?, ?], Memory::HBM>, q : 
                 if row > last {
                   kept = last;
                 }
-                let pr0 = lane_value(p0, r);
-                o0_0 = fused(half_at(v_cache, kept, g, d, 0), pr0, o0_0);
-                o0_1 = fused(half_at(v_cache, kept, g, d, 1), pr0, o0_1);
-                o0_2 = fused(half_at(v_cache, kept, g, d, 2), pr0, o0_2);
-                o0_3 = fused(half_at(v_cache, kept, g, d, 3), pr0, o0_3);
-                let pr1 = lane_value(p1, r);
-                o1_0 = fused(half_at(v_cache, kept, g, d, 0), pr1, o1_0);
-                o1_1 = fused(half_at(v_cache, kept, g, d, 1), pr1, o1_1);
-                o1_2 = fused(half_at(v_cache, kept, g, d, 2), pr1, o1_2);
-                o1_3 = fused(half_at(v_cache, kept, g, d, 3), pr1, o1_3);
-                let pr2 = lane_value(p2, r);
-                o2_0 = fused(half_at(v_cache, kept, g, d, 0), pr2, o2_0);
-                o2_1 = fused(half_at(v_cache, kept, g, d, 1), pr2, o2_1);
-                o2_2 = fused(half_at(v_cache, kept, g, d, 2), pr2, o2_2);
-                o2_3 = fused(half_at(v_cache, kept, g, d, 3), pr2, o2_3);
-                let pr3 = lane_value(p3, r);
-                o3_0 = fused(half_at(v_cache, kept, g, d, 0), pr3, o3_0);
-                o3_1 = fused(half_at(v_cache, kept, g, d, 1), pr3, o3_1);
-                o3_2 = fused(half_at(v_cache, kept, g, d, 2), pr3, o3_2);
-                o3_3 = fused(half_at(v_cache, kept, g, d, 3), pr3, o3_3);
-                let pr4 = lane_value(p4, r);
-                o4_0 = fused(half_at(v_cache, kept, g, d, 0), pr4, o4_0);
-                o4_1 = fused(half_at(v_cache, kept, g, d, 1), pr4, o4_1);
-                o4_2 = fused(half_at(v_cache, kept, g, d, 2), pr4, o4_2);
-                o4_3 = fused(half_at(v_cache, kept, g, d, 3), pr4, o4_3);
-                let pr5 = lane_value(p5, r);
-                o5_0 = fused(half_at(v_cache, kept, g, d, 0), pr5, o5_0);
-                o5_1 = fused(half_at(v_cache, kept, g, d, 1), pr5, o5_1);
-                o5_2 = fused(half_at(v_cache, kept, g, d, 2), pr5, o5_2);
-                o5_3 = fused(half_at(v_cache, kept, g, d, 3), pr5, o5_3);
-                let pr6 = lane_value(p6, r);
-                o6_0 = fused(half_at(v_cache, kept, g, d, 0), pr6, o6_0);
-                o6_1 = fused(half_at(v_cache, kept, g, d, 1), pr6, o6_1);
-                o6_2 = fused(half_at(v_cache, kept, g, d, 2), pr6, o6_2);
-                o6_3 = fused(half_at(v_cache, kept, g, d, 3), pr6, o6_3);
+                let pr0 = simd_value(p0, r);
+                o0_0 = fused(half4_at(v_cache, kept, g, d, 0), pr0, o0_0);
+                o0_1 = fused(half4_at(v_cache, kept, g, d, 1), pr0, o0_1);
+                o0_2 = fused(half4_at(v_cache, kept, g, d, 2), pr0, o0_2);
+                o0_3 = fused(half4_at(v_cache, kept, g, d, 3), pr0, o0_3);
+                let pr1 = simd_value(p1, r);
+                o1_0 = fused(half4_at(v_cache, kept, g, d, 0), pr1, o1_0);
+                o1_1 = fused(half4_at(v_cache, kept, g, d, 1), pr1, o1_1);
+                o1_2 = fused(half4_at(v_cache, kept, g, d, 2), pr1, o1_2);
+                o1_3 = fused(half4_at(v_cache, kept, g, d, 3), pr1, o1_3);
+                let pr2 = simd_value(p2, r);
+                o2_0 = fused(half4_at(v_cache, kept, g, d, 0), pr2, o2_0);
+                o2_1 = fused(half4_at(v_cache, kept, g, d, 1), pr2, o2_1);
+                o2_2 = fused(half4_at(v_cache, kept, g, d, 2), pr2, o2_2);
+                o2_3 = fused(half4_at(v_cache, kept, g, d, 3), pr2, o2_3);
+                let pr3 = simd_value(p3, r);
+                o3_0 = fused(half4_at(v_cache, kept, g, d, 0), pr3, o3_0);
+                o3_1 = fused(half4_at(v_cache, kept, g, d, 1), pr3, o3_1);
+                o3_2 = fused(half4_at(v_cache, kept, g, d, 2), pr3, o3_2);
+                o3_3 = fused(half4_at(v_cache, kept, g, d, 3), pr3, o3_3);
+                let pr4 = simd_value(p4, r);
+                o4_0 = fused(half4_at(v_cache, kept, g, d, 0), pr4, o4_0);
+                o4_1 = fused(half4_at(v_cache, kept, g, d, 1), pr4, o4_1);
+                o4_2 = fused(half4_at(v_cache, kept, g, d, 2), pr4, o4_2);
+                o4_3 = fused(half4_at(v_cache, kept, g, d, 3), pr4, o4_3);
+                let pr5 = simd_value(p5, r);
+                o5_0 = fused(half4_at(v_cache, kept, g, d, 0), pr5, o5_0);
+                o5_1 = fused(half4_at(v_cache, kept, g, d, 1), pr5, o5_1);
+                o5_2 = fused(half4_at(v_cache, kept, g, d, 2), pr5, o5_2);
+                o5_3 = fused(half4_at(v_cache, kept, g, d, 3), pr5, o5_3);
+                let pr6 = simd_value(p6, r);
+                o6_0 = fused(half4_at(v_cache, kept, g, d, 0), pr6, o6_0);
+                o6_1 = fused(half4_at(v_cache, kept, g, d, 1), pr6, o6_1);
+                o6_2 = fused(half4_at(v_cache, kept, g, d, 2), pr6, o6_2);
+                o6_3 = fused(half4_at(v_cache, kept, g, d, 3), pr6, o6_3);
               }
               c = c + nwg;
             }
@@ -1871,39 +1872,39 @@ fn round_attention_parts_8(part : &mut Tensor<f32, [?, ?, ?], Memory::HBM>, q : 
                 if row > last {
                   kept = last;
                 }
-                let k0 = half_at(k_cache, kept, g, d, 0);
-                let k1 = half_at(k_cache, kept, g, d, 1);
-                let k2 = half_at(k_cache, kept, g, d, 2);
-                let k3 = half_at(k_cache, kept, g, d, 3);
-                let mut score0 = lane_sum(k0 * q0_0 + k1 * q0_1 + k2 * q0_2 + k3 * q0_3);
+                let k0 = half4_at(k_cache, kept, g, d, 0);
+                let k1 = half4_at(k_cache, kept, g, d, 1);
+                let k2 = half4_at(k_cache, kept, g, d, 2);
+                let k3 = half4_at(k_cache, kept, g, d, 3);
+                let mut score0 = simd_sum(k0 * q0_0 + k1 * q0_1 + k2 * q0_2 + k3 * q0_3);
                 if row > pos + 0 {
                   score0 = -3.0e38;
                 }
-                let mut score1 = lane_sum(k0 * q1_0 + k1 * q1_1 + k2 * q1_2 + k3 * q1_3);
+                let mut score1 = simd_sum(k0 * q1_0 + k1 * q1_1 + k2 * q1_2 + k3 * q1_3);
                 if row > pos + 1 {
                   score1 = -3.0e38;
                 }
-                let mut score2 = lane_sum(k0 * q2_0 + k1 * q2_1 + k2 * q2_2 + k3 * q2_3);
+                let mut score2 = simd_sum(k0 * q2_0 + k1 * q2_1 + k2 * q2_2 + k3 * q2_3);
                 if row > pos + 2 {
                   score2 = -3.0e38;
                 }
-                let mut score3 = lane_sum(k0 * q3_0 + k1 * q3_1 + k2 * q3_2 + k3 * q3_3);
+                let mut score3 = simd_sum(k0 * q3_0 + k1 * q3_1 + k2 * q3_2 + k3 * q3_3);
                 if row > pos + 3 {
                   score3 = -3.0e38;
                 }
-                let mut score4 = lane_sum(k0 * q4_0 + k1 * q4_1 + k2 * q4_2 + k3 * q4_3);
+                let mut score4 = simd_sum(k0 * q4_0 + k1 * q4_1 + k2 * q4_2 + k3 * q4_3);
                 if row > pos + 4 {
                   score4 = -3.0e38;
                 }
-                let mut score5 = lane_sum(k0 * q5_0 + k1 * q5_1 + k2 * q5_2 + k3 * q5_3);
+                let mut score5 = simd_sum(k0 * q5_0 + k1 * q5_1 + k2 * q5_2 + k3 * q5_3);
                 if row > pos + 5 {
                   score5 = -3.0e38;
                 }
-                let mut score6 = lane_sum(k0 * q6_0 + k1 * q6_1 + k2 * q6_2 + k3 * q6_3);
+                let mut score6 = simd_sum(k0 * q6_0 + k1 * q6_1 + k2 * q6_2 + k3 * q6_3);
                 if row > pos + 6 {
                   score6 = -3.0e38;
                 }
-                let mut score7 = lane_sum(k0 * q7_0 + k1 * q7_1 + k2 * q7_2 + k3 * q7_3);
+                let mut score7 = simd_sum(k0 * q7_0 + k1 * q7_1 + k2 * q7_2 + k3 * q7_3);
                 if row > pos + 7 {
                   score7 = -3.0e38;
                 }
@@ -1920,10 +1921,10 @@ fn round_attention_parts_8(part : &mut Tensor<f32, [?, ?, ?], Memory::HBM>, q : 
               }
               let mut p0 : f32 = 0.0;
               if c < (pos + 0 + 32) / 32 {
-                let top = big0.max(lane_max(mine0));
+                let top = big0.max(simd_max(mine0));
                 let shrink = (big0 - top).fast_exp();
                 p0 = (mine0 - top).fast_exp();
-                total0 = total0 * shrink + lane_sum(p0);
+                total0 = total0 * shrink + simd_sum(p0);
                 o0_0 = o0_0 * shrink;
                 o0_1 = o0_1 * shrink;
                 o0_2 = o0_2 * shrink;
@@ -1932,10 +1933,10 @@ fn round_attention_parts_8(part : &mut Tensor<f32, [?, ?, ?], Memory::HBM>, q : 
               }
               let mut p1 : f32 = 0.0;
               if c < (pos + 1 + 32) / 32 {
-                let top = big1.max(lane_max(mine1));
+                let top = big1.max(simd_max(mine1));
                 let shrink = (big1 - top).fast_exp();
                 p1 = (mine1 - top).fast_exp();
-                total1 = total1 * shrink + lane_sum(p1);
+                total1 = total1 * shrink + simd_sum(p1);
                 o1_0 = o1_0 * shrink;
                 o1_1 = o1_1 * shrink;
                 o1_2 = o1_2 * shrink;
@@ -1944,10 +1945,10 @@ fn round_attention_parts_8(part : &mut Tensor<f32, [?, ?, ?], Memory::HBM>, q : 
               }
               let mut p2 : f32 = 0.0;
               if c < (pos + 2 + 32) / 32 {
-                let top = big2.max(lane_max(mine2));
+                let top = big2.max(simd_max(mine2));
                 let shrink = (big2 - top).fast_exp();
                 p2 = (mine2 - top).fast_exp();
-                total2 = total2 * shrink + lane_sum(p2);
+                total2 = total2 * shrink + simd_sum(p2);
                 o2_0 = o2_0 * shrink;
                 o2_1 = o2_1 * shrink;
                 o2_2 = o2_2 * shrink;
@@ -1956,10 +1957,10 @@ fn round_attention_parts_8(part : &mut Tensor<f32, [?, ?, ?], Memory::HBM>, q : 
               }
               let mut p3 : f32 = 0.0;
               if c < (pos + 3 + 32) / 32 {
-                let top = big3.max(lane_max(mine3));
+                let top = big3.max(simd_max(mine3));
                 let shrink = (big3 - top).fast_exp();
                 p3 = (mine3 - top).fast_exp();
-                total3 = total3 * shrink + lane_sum(p3);
+                total3 = total3 * shrink + simd_sum(p3);
                 o3_0 = o3_0 * shrink;
                 o3_1 = o3_1 * shrink;
                 o3_2 = o3_2 * shrink;
@@ -1968,10 +1969,10 @@ fn round_attention_parts_8(part : &mut Tensor<f32, [?, ?, ?], Memory::HBM>, q : 
               }
               let mut p4 : f32 = 0.0;
               if c < (pos + 4 + 32) / 32 {
-                let top = big4.max(lane_max(mine4));
+                let top = big4.max(simd_max(mine4));
                 let shrink = (big4 - top).fast_exp();
                 p4 = (mine4 - top).fast_exp();
-                total4 = total4 * shrink + lane_sum(p4);
+                total4 = total4 * shrink + simd_sum(p4);
                 o4_0 = o4_0 * shrink;
                 o4_1 = o4_1 * shrink;
                 o4_2 = o4_2 * shrink;
@@ -1980,10 +1981,10 @@ fn round_attention_parts_8(part : &mut Tensor<f32, [?, ?, ?], Memory::HBM>, q : 
               }
               let mut p5 : f32 = 0.0;
               if c < (pos + 5 + 32) / 32 {
-                let top = big5.max(lane_max(mine5));
+                let top = big5.max(simd_max(mine5));
                 let shrink = (big5 - top).fast_exp();
                 p5 = (mine5 - top).fast_exp();
-                total5 = total5 * shrink + lane_sum(p5);
+                total5 = total5 * shrink + simd_sum(p5);
                 o5_0 = o5_0 * shrink;
                 o5_1 = o5_1 * shrink;
                 o5_2 = o5_2 * shrink;
@@ -1992,10 +1993,10 @@ fn round_attention_parts_8(part : &mut Tensor<f32, [?, ?, ?], Memory::HBM>, q : 
               }
               let mut p6 : f32 = 0.0;
               if c < (pos + 6 + 32) / 32 {
-                let top = big6.max(lane_max(mine6));
+                let top = big6.max(simd_max(mine6));
                 let shrink = (big6 - top).fast_exp();
                 p6 = (mine6 - top).fast_exp();
-                total6 = total6 * shrink + lane_sum(p6);
+                total6 = total6 * shrink + simd_sum(p6);
                 o6_0 = o6_0 * shrink;
                 o6_1 = o6_1 * shrink;
                 o6_2 = o6_2 * shrink;
@@ -2004,10 +2005,10 @@ fn round_attention_parts_8(part : &mut Tensor<f32, [?, ?, ?], Memory::HBM>, q : 
               }
               let mut p7 : f32 = 0.0;
               if c < (pos + 7 + 32) / 32 {
-                let top = big7.max(lane_max(mine7));
+                let top = big7.max(simd_max(mine7));
                 let shrink = (big7 - top).fast_exp();
                 p7 = (mine7 - top).fast_exp();
-                total7 = total7 * shrink + lane_sum(p7);
+                total7 = total7 * shrink + simd_sum(p7);
                 o7_0 = o7_0 * shrink;
                 o7_1 = o7_1 * shrink;
                 o7_2 = o7_2 * shrink;
@@ -2020,46 +2021,46 @@ fn round_attention_parts_8(part : &mut Tensor<f32, [?, ?, ?], Memory::HBM>, q : 
                 if row > last {
                   kept = last;
                 }
-                let pr0 = lane_value(p0, r);
-                o0_0 = fused(half_at(v_cache, kept, g, d, 0), pr0, o0_0);
-                o0_1 = fused(half_at(v_cache, kept, g, d, 1), pr0, o0_1);
-                o0_2 = fused(half_at(v_cache, kept, g, d, 2), pr0, o0_2);
-                o0_3 = fused(half_at(v_cache, kept, g, d, 3), pr0, o0_3);
-                let pr1 = lane_value(p1, r);
-                o1_0 = fused(half_at(v_cache, kept, g, d, 0), pr1, o1_0);
-                o1_1 = fused(half_at(v_cache, kept, g, d, 1), pr1, o1_1);
-                o1_2 = fused(half_at(v_cache, kept, g, d, 2), pr1, o1_2);
-                o1_3 = fused(half_at(v_cache, kept, g, d, 3), pr1, o1_3);
-                let pr2 = lane_value(p2, r);
-                o2_0 = fused(half_at(v_cache, kept, g, d, 0), pr2, o2_0);
-                o2_1 = fused(half_at(v_cache, kept, g, d, 1), pr2, o2_1);
-                o2_2 = fused(half_at(v_cache, kept, g, d, 2), pr2, o2_2);
-                o2_3 = fused(half_at(v_cache, kept, g, d, 3), pr2, o2_3);
-                let pr3 = lane_value(p3, r);
-                o3_0 = fused(half_at(v_cache, kept, g, d, 0), pr3, o3_0);
-                o3_1 = fused(half_at(v_cache, kept, g, d, 1), pr3, o3_1);
-                o3_2 = fused(half_at(v_cache, kept, g, d, 2), pr3, o3_2);
-                o3_3 = fused(half_at(v_cache, kept, g, d, 3), pr3, o3_3);
-                let pr4 = lane_value(p4, r);
-                o4_0 = fused(half_at(v_cache, kept, g, d, 0), pr4, o4_0);
-                o4_1 = fused(half_at(v_cache, kept, g, d, 1), pr4, o4_1);
-                o4_2 = fused(half_at(v_cache, kept, g, d, 2), pr4, o4_2);
-                o4_3 = fused(half_at(v_cache, kept, g, d, 3), pr4, o4_3);
-                let pr5 = lane_value(p5, r);
-                o5_0 = fused(half_at(v_cache, kept, g, d, 0), pr5, o5_0);
-                o5_1 = fused(half_at(v_cache, kept, g, d, 1), pr5, o5_1);
-                o5_2 = fused(half_at(v_cache, kept, g, d, 2), pr5, o5_2);
-                o5_3 = fused(half_at(v_cache, kept, g, d, 3), pr5, o5_3);
-                let pr6 = lane_value(p6, r);
-                o6_0 = fused(half_at(v_cache, kept, g, d, 0), pr6, o6_0);
-                o6_1 = fused(half_at(v_cache, kept, g, d, 1), pr6, o6_1);
-                o6_2 = fused(half_at(v_cache, kept, g, d, 2), pr6, o6_2);
-                o6_3 = fused(half_at(v_cache, kept, g, d, 3), pr6, o6_3);
-                let pr7 = lane_value(p7, r);
-                o7_0 = fused(half_at(v_cache, kept, g, d, 0), pr7, o7_0);
-                o7_1 = fused(half_at(v_cache, kept, g, d, 1), pr7, o7_1);
-                o7_2 = fused(half_at(v_cache, kept, g, d, 2), pr7, o7_2);
-                o7_3 = fused(half_at(v_cache, kept, g, d, 3), pr7, o7_3);
+                let pr0 = simd_value(p0, r);
+                o0_0 = fused(half4_at(v_cache, kept, g, d, 0), pr0, o0_0);
+                o0_1 = fused(half4_at(v_cache, kept, g, d, 1), pr0, o0_1);
+                o0_2 = fused(half4_at(v_cache, kept, g, d, 2), pr0, o0_2);
+                o0_3 = fused(half4_at(v_cache, kept, g, d, 3), pr0, o0_3);
+                let pr1 = simd_value(p1, r);
+                o1_0 = fused(half4_at(v_cache, kept, g, d, 0), pr1, o1_0);
+                o1_1 = fused(half4_at(v_cache, kept, g, d, 1), pr1, o1_1);
+                o1_2 = fused(half4_at(v_cache, kept, g, d, 2), pr1, o1_2);
+                o1_3 = fused(half4_at(v_cache, kept, g, d, 3), pr1, o1_3);
+                let pr2 = simd_value(p2, r);
+                o2_0 = fused(half4_at(v_cache, kept, g, d, 0), pr2, o2_0);
+                o2_1 = fused(half4_at(v_cache, kept, g, d, 1), pr2, o2_1);
+                o2_2 = fused(half4_at(v_cache, kept, g, d, 2), pr2, o2_2);
+                o2_3 = fused(half4_at(v_cache, kept, g, d, 3), pr2, o2_3);
+                let pr3 = simd_value(p3, r);
+                o3_0 = fused(half4_at(v_cache, kept, g, d, 0), pr3, o3_0);
+                o3_1 = fused(half4_at(v_cache, kept, g, d, 1), pr3, o3_1);
+                o3_2 = fused(half4_at(v_cache, kept, g, d, 2), pr3, o3_2);
+                o3_3 = fused(half4_at(v_cache, kept, g, d, 3), pr3, o3_3);
+                let pr4 = simd_value(p4, r);
+                o4_0 = fused(half4_at(v_cache, kept, g, d, 0), pr4, o4_0);
+                o4_1 = fused(half4_at(v_cache, kept, g, d, 1), pr4, o4_1);
+                o4_2 = fused(half4_at(v_cache, kept, g, d, 2), pr4, o4_2);
+                o4_3 = fused(half4_at(v_cache, kept, g, d, 3), pr4, o4_3);
+                let pr5 = simd_value(p5, r);
+                o5_0 = fused(half4_at(v_cache, kept, g, d, 0), pr5, o5_0);
+                o5_1 = fused(half4_at(v_cache, kept, g, d, 1), pr5, o5_1);
+                o5_2 = fused(half4_at(v_cache, kept, g, d, 2), pr5, o5_2);
+                o5_3 = fused(half4_at(v_cache, kept, g, d, 3), pr5, o5_3);
+                let pr6 = simd_value(p6, r);
+                o6_0 = fused(half4_at(v_cache, kept, g, d, 0), pr6, o6_0);
+                o6_1 = fused(half4_at(v_cache, kept, g, d, 1), pr6, o6_1);
+                o6_2 = fused(half4_at(v_cache, kept, g, d, 2), pr6, o6_2);
+                o6_3 = fused(half4_at(v_cache, kept, g, d, 3), pr6, o6_3);
+                let pr7 = simd_value(p7, r);
+                o7_0 = fused(half4_at(v_cache, kept, g, d, 0), pr7, o7_0);
+                o7_1 = fused(half4_at(v_cache, kept, g, d, 1), pr7, o7_1);
+                o7_2 = fused(half4_at(v_cache, kept, g, d, 2), pr7, o7_2);
+                o7_3 = fused(half4_at(v_cache, kept, g, d, 3), pr7, o7_3);
               }
               c = c + nwg;
             }
@@ -2168,7 +2169,7 @@ fn round_attention_parts_8(part : &mut Tensor<f32, [?, ?, ?], Memory::HBM>, q : 
 /// `vec_attention_merge` for queries t0 to t0 + n - 1, whose parts are at part[h][w][132 t ..]: out[t][h]
 /// gets the attention of head h of query t. The code is that of `vec_attention_merge`, with the parts of query
 /// t at 132 t, so a query gives the same bits in both.
-fn round_attention_merge(out : &mut Tensor<f32, [?, ?, ?], Memory::HBM>, part : &Tensor<f32, [?, ?, ?], Memory::HBM>, parts : i32, t0 : i32, n : i32, q_heads : i32) -> void {
+pub fn round_attention_merge(out : &mut Tensor<f32, [?, ?, ?], Memory::HBM>, part : &Tensor<f32, [?, ?, ?], Memory::HBM>, parts : i32, t0 : i32, n : i32, q_heads : i32) -> void {
   spawn on(Topology::Device) {
     for i in 0..n across blocks {
       for h in 0..q_heads across blocks {

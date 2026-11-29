@@ -12,7 +12,7 @@ work for each of its n queries that the block of `vec_attention_parts` does for 
 order, but it reads each row of K and V once for all of them. A query skips the blocks of 32
 positions after its own position, and a row after its position gets the score -3e38 and so the
 weight 0, as in `vec_attention_parts`. The rows after the last query are not read. The kernels call
-the small `mlir!` functions of src/attention.vx.
+the small `mlir!` functions of src/simd.vx, and `fused` of src/attention.vx.
 
     python3 scripts/round_attention.py
 
@@ -66,9 +66,9 @@ def parts(n):
     d('  kept = last;')
     d('}')
     for j in range(4):
-        d(f'let k{j} = half_at(k_cache, kept, g, d, {j});')
+        d(f'let k{j} = half4_at(k_cache, kept, g, d, {j});')
     for t in T:
-        d(f'let mut score{t} = lane_sum(k0 * q{t}_0 + k1 * q{t}_1 + k2 * q{t}_2 + k3 * q{t}_3);')
+        d(f'let mut score{t} = simd_sum(k0 * q{t}_0 + k1 * q{t}_1 + k2 * q{t}_2 + k3 * q{t}_3);')
         d(f'if row > pos + {t} {{')
         d(f'  score{t} = -3.0e38;')
         d('}')
@@ -82,10 +82,10 @@ def parts(n):
     for t in T:
         c(f'let mut p{t} : f32 = 0.0;')
         c(f'if c < (pos + {t} + 32) / 32 {{')
-        d(f'let top = big{t}.max(lane_max(mine{t}));')
+        d(f'let top = big{t}.max(simd_max(mine{t}));')
         d(f'let shrink = (big{t} - top).fast_exp();')
         d(f'p{t} = (mine{t} - top).fast_exp();')
-        d(f'total{t} = total{t} * shrink + lane_sum(p{t});')
+        d(f'total{t} = total{t} * shrink + simd_sum(p{t});')
         for j in range(4):
             d(f'o{t}_{j} = o{t}_{j} * shrink;')
         d(f'big{t} = top;')
@@ -98,9 +98,9 @@ def parts(n):
     d('  kept = last;')
     d('}')
     for t in T:
-        d(f'let pr{t} = lane_value(p{t}, r);')
+        d(f'let pr{t} = simd_value(p{t}, r);')
         for j in range(4):
-            d(f'o{t}_{j} = fused(half_at(v_cache, kept, g, d, {j}), pr{t}, o{t}_{j});')
+            d(f'o{t}_{j} = fused(half4_at(v_cache, kept, g, d, {j}), pr{t}, o{t}_{j});')
     c('}')
     c('c = c + nwg;')
     b('}')

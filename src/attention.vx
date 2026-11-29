@@ -13,11 +13,12 @@
 //
 // `vec_attention`, for head_dim 128, has the design of llama.cpp's flash attention for one token
 // (kernel_flash_attn_ext_vec and kernel_flash_attn_ext_vec_reduce), MIT License, Copyright (c) 2023-2026
-// The ggml authors. Its kernels are Vx code. Small `mlir!` functions do the operations that Vx v0.0.5
-// cannot write in a kernel: a sum, a largest value or a value across the lanes of a SIMD group, a load of
-// 4 halves in 8 bytes, and a fused multiply-add.
+// The ggml authors. Its kernels are Vx code. The small `mlir!` functions of src/simd.vx do the operations
+// that Vx v0.0.5 cannot write in a kernel: a sum, a largest value or a value across the lanes of a SIMD
+// group, and a load of 4 halves in 8 bytes. `fused` below does a fused multiply-add.
 import core::num;
 import std::nn;
+import qwen::simd;
 
 /// Attention of the token at position `pos` over rows 0 to `pos` of the KV cache, with a softmax
 /// of the scores q . k / sqrt(head_dim). `part` is scratch space from `split_attention_scratch`.
@@ -25,7 +26,7 @@ import std::nn;
 /// The blocks of the first kernel split the positions, 32 to a block below position 640 and 64 from
 /// there on. A block serves the 8 heads of Q that share a head of K and V, so it reads each row of
 /// the cache once for all 8. A second kernel merges the parts of the blocks for each head.
-fn split_attention<M : Memory>(out : &mut Tensor<f32, [?, ?], Memory::M>, part : &mut Tensor<f32, [?, ?, ?, ?], Memory::M>, q : &Tensor<f32, [?, ?], Memory::M>, k_cache : &Tensor<f16, [?, ?, ?], Memory::M>, v_cache : &Tensor<f16, [?, ?, ?], Memory::M>, pos : i32, q_heads : i32, kv_heads : i32, head_dim : i32) -> void {
+pub fn split_attention<M : Memory>(out : &mut Tensor<f32, [?, ?], Memory::M>, part : &mut Tensor<f32, [?, ?, ?, ?], Memory::M>, q : &Tensor<f32, [?, ?], Memory::M>, k_cache : &Tensor<f16, [?, ?, ?], Memory::M>, v_cache : &Tensor<f16, [?, ?, ?], Memory::M>, pos : i32, q_heads : i32, kv_heads : i32, head_dim : i32) -> void {
   nn_check_heads(q.extent(0), q.extent(1), q_heads, head_dim);
   nn_check_heads(out.extent(0), out.extent(1), q_heads, head_dim);
   nn_check_cache(k_cache.extent(0), k_cache.extent(1), k_cache.extent(2), pos, kv_heads, head_dim);
@@ -52,7 +53,7 @@ fn split_attention<M : Memory>(out : &mut Tensor<f32, [?, ?], Memory::M>, part :
 /// (llama.cpp goes on to 4 SIMD groups of 32 a block, but 128 parts are no faster here: their merge costs what
 /// they save.) `vec_attention_merge` then merges the parts. `part` is scratch space from
 /// `vec_attention_scratch`.
-fn vec_attention(out : &mut Tensor<f32, [?, ?], Memory::HBM>, part : &mut Tensor<f32, [?, ?, ?], Memory::HBM>, q : &Tensor<f32, [?, ?], Memory::HBM>, k_cache : &Tensor<f16, [?, ?, ?], Memory::HBM>, v_cache : &Tensor<f16, [?, ?, ?], Memory::HBM>, pos : i32, q_heads : i32, kv_heads : i32, head_dim : i32) -> void {
+pub fn vec_attention(out : &mut Tensor<f32, [?, ?], Memory::HBM>, part : &mut Tensor<f32, [?, ?, ?], Memory::HBM>, q : &Tensor<f32, [?, ?], Memory::HBM>, k_cache : &Tensor<f16, [?, ?, ?], Memory::HBM>, v_cache : &Tensor<f16, [?, ?, ?], Memory::HBM>, pos : i32, q_heads : i32, kv_heads : i32, head_dim : i32) -> void {
   nn_check_heads(q.extent(0), q.extent(1), q_heads, head_dim);
   nn_check_heads(out.extent(0), out.extent(1), q_heads, head_dim);
   nn_check_cache(k_cache.extent(0), k_cache.extent(1), k_cache.extent(2), pos, kv_heads, head_dim);
@@ -71,69 +72,23 @@ fn vec_attention(out : &mut Tensor<f32, [?, ?], Memory::HBM>, part : &mut Tensor
 /// The scratch space of `vec_attention`, on the CPU: up to 128 parts for each head of Q, each the sum of V
 /// (128 values), the largest score, and the sum of the weights. A part has 132 values, so that each starts
 /// at a multiple of 16 bytes.
-fn vec_attention_scratch(q_heads : i32) -> Tensor<f32, [?, ?, ?]> {
+pub fn vec_attention_scratch(q_heads : i32) -> Tensor<f32, [?, ?, ?]> {
   return Tensor<f32>([q_heads, 128, 132]);
 }
 
-/// The sum of `x` over the 32 lanes of a SIMD group. Each lane gets the sum.
-fn lane_sum(x : f32) on Topology::Device -> f32
+
+
+
+
+/// a b + c with one rounding. `mul_add` of Vx v0.0.6 does this, but it does not say `ensures
+/// writes_only()`, so a kernel cannot call it (vx-lang/Vx#3456).
+pkg fn fused(a : f32, b : f32, c : f32) on Topology::Device -> f32
 ensures writes_only()
 {
-  return mlir!( inputs : (%x = x : f32), returns : f32, dialects : ["gpu"], ensures : [writes_only()]) {
-    %r = gpu.subgroup_reduce add %x : (f32) -> f32
-    macro.yield %r : f32
-  };
-}
-
-/// The largest `x` over the 32 lanes of a SIMD group. Each lane gets it.
-fn lane_max(x : f32) on Topology::Device -> f32
-ensures writes_only()
-{
-  return mlir!( inputs : (%x = x : f32), returns : f32, dialects : ["gpu"], ensures : [writes_only()]) {
-    %r = gpu.subgroup_reduce maxnumf %x : (f32) -> f32
-    macro.yield %r : f32
-  };
-}
-
-/// The value of `x` in lane `src` of the SIMD group.
-fn lane_value(x : f32, src : i32) on Topology::Device -> f32
-ensures writes_only()
-{
-  return mlir!( inputs : (%x = x : f32, %src = src : i32), returns : f32, dialects : ["arith", "gpu"], ensures : [writes_only()]) {
-    %w = arith.constant 32 : i32
-    %r, %ok = gpu.shuffle idx %x, %src, %w : f32
-    macro.yield %r : f32
-  };
-}
-
-/// t[row][g][d + j] for j 0 to 3, from one 8-byte load of the 4 halves at d, a multiple of 4. The compiler
-/// merges the loads of the 4 calls for one d into one.
-fn half_at(t : &Tensor<f16, [?, ?, ?], Memory::HBM>, row : i32, g : i32, d : i32, j : i32) on Topology::Device -> f32
-ensures reads_only(t)
-{
-  return mlir!( inputs : (%t = t : memref<?x?x?xf16>, %row = row : i32, %g = g : i32, %d = d : i32, %j = j : i32), returns : f32, dialects : ["arith", "vector"], ensures : [reads_only(t)]) {
-    %r = arith.index_cast %row : i32 to index
-    %gi = arith.index_cast %g : i32 to index
-    %di = arith.index_cast %d : i32 to index
-    %ji = arith.index_cast %j : i32 to index
-    %h = vector.load %t[%r, %gi, %di] {
-      alignment = 8
-    } : memref<?x?x?xf16>, vector<4xf16>
-    %x = vector.extract %h[%ji] : f16 from vector<4xf16>
-    %f = arith.extf %x : f16 to f32
-    macro.yield %f : f32
-  };
-}
-
-/// a b + c with one rounding. `mul_add` of Vx v0.0.5 does this, but its parallel checker does not know
-/// that `mul_add` writes no memory, so a kernel cannot call it.
-fn fused(a : f32, b : f32, c : f32) on Topology::Device -> f32
-ensures writes_only()
-{
-  return mlir!( inputs : (%a = a : f32, %b = b : f32, %c = c : f32), returns : f32, dialects : ["math"], ensures : [writes_only()]) {
+  return unsafe { mlir!( inputs : (%a = a : f32, %b = b : f32, %c = c : f32), returns : f32, dialects : ["math"], ensures : [writes_only()]) {
     %r = math.fma %a, %b, %c : f32
     macro.yield %r : f32
-  };
+  } };
 }
 
 /// The parts of `vec_attention`, as llama.cpp's kernel_flash_attn_ext_vec. Block (h, w) is a SIMD group for
@@ -172,11 +127,11 @@ fn vec_attention_parts(part : &mut Tensor<f32, [?, ?, ?], Memory::HBM>, q : &Ten
                 if row > pos {
                   kept = pos;
                 }
-                let k0 = half_at(k_cache, kept, g, d, 0);
-                let k1 = half_at(k_cache, kept, g, d, 1);
-                let k2 = half_at(k_cache, kept, g, d, 2);
-                let k3 = half_at(k_cache, kept, g, d, 3);
-                let mut score = lane_sum(k0 * q0 + k1 * q1 + k2 * q2 + k3 * q3);
+                let k0 = half4_at(k_cache, kept, g, d, 0);
+                let k1 = half4_at(k_cache, kept, g, d, 1);
+                let k2 = half4_at(k_cache, kept, g, d, 2);
+                let k3 = half4_at(k_cache, kept, g, d, 3);
+                let mut score = simd_sum(k0 * q0 + k1 * q1 + k2 * q2 + k3 * q3);
                 if row > pos {
                   score = -3.0e38;
                 }
@@ -184,10 +139,10 @@ fn vec_attention_parts(part : &mut Tensor<f32, [?, ?, ?], Memory::HBM>, q : &Ten
                   mine = score;
                 }
               }
-              let top = big.max(lane_max(mine));
+              let top = big.max(simd_max(mine));
               let shrink = (big - top).fast_exp();
               let p = (mine - top).fast_exp();
-              total = total * shrink + lane_sum(p);
+              total = total * shrink + simd_sum(p);
               o0 = o0 * shrink;
               o1 = o1 * shrink;
               o2 = o2 * shrink;
@@ -198,11 +153,11 @@ fn vec_attention_parts(part : &mut Tensor<f32, [?, ?, ?], Memory::HBM>, q : &Ten
                 if row > pos {
                   kept = pos;
                 }
-                let pr = lane_value(p, r);
-                o0 = fused(half_at(v_cache, kept, g, d, 0), pr, o0);
-                o1 = fused(half_at(v_cache, kept, g, d, 1), pr, o1);
-                o2 = fused(half_at(v_cache, kept, g, d, 2), pr, o2);
-                o3 = fused(half_at(v_cache, kept, g, d, 3), pr, o3);
+                let pr = simd_value(p, r);
+                o0 = fused(half4_at(v_cache, kept, g, d, 0), pr, o0);
+                o1 = fused(half4_at(v_cache, kept, g, d, 1), pr, o1);
+                o2 = fused(half4_at(v_cache, kept, g, d, 2), pr, o2);
+                o3 = fused(half4_at(v_cache, kept, g, d, 3), pr, o3);
               }
               big = top;
               c = c + nwg;
@@ -234,7 +189,7 @@ fn vec_attention_parts(part : &mut Tensor<f32, [?, ?, ?], Memory::HBM>, q : &Ten
 /// Merges the first `parts` parts of `vec_attention_parts` for each head of Q. A block of 32 lanes does 32
 /// values of one head, a value for each lane. Each lane adds up the parts in order, from part 0 to the last,
 /// as `round_attention_merge` does, so a query gives the same bits in both.
-fn vec_attention_merge(out : &mut Tensor<f32, [?, ?], Memory::HBM>, part : &Tensor<f32, [?, ?, ?], Memory::HBM>, parts : i32, q_heads : i32) -> void {
+pub fn vec_attention_merge(out : &mut Tensor<f32, [?, ?], Memory::HBM>, part : &Tensor<f32, [?, ?, ?], Memory::HBM>, parts : i32, q_heads : i32) -> void {
   spawn on(Topology::Device) {
     for h in 0..q_heads across blocks {
       for dq in 0..4 across blocks {
@@ -271,7 +226,7 @@ fn vec_attention_merge(out : &mut Tensor<f32, [?, ?], Memory::HBM>, part : &Tens
 /// The scratch space of `split_attention` for positions below `max_seq`, on the CPU. Transfer it to the
 /// memory of the other tensors. Each block of positions writes the weighted sum of V for each of its
 /// heads, then the largest score and the sum of the weights.
-fn split_attention_scratch(max_seq : i32, q_heads : i32, kv_heads : i32, head_dim : i32) -> Tensor<f32, [?, ?, ?, ?]> {
+pkg fn split_attention_scratch(max_seq : i32, q_heads : i32, kv_heads : i32, head_dim : i32) -> Tensor<f32, [?, ?, ?, ?]> {
   // 20 blocks of 32 positions below position 640, and blocks of 64 positions from there on.
   let mut splits = (max_seq + 63) / 64;
   if splits < 20 {
@@ -774,7 +729,7 @@ fn split_attention_merge<M : Memory>(out : &mut Tensor<f32, [?, ?], Memory::M>, 
 /// q, turned, to `q_out`, and each head of k, turned, and of v to row `pos` of the cache. Value i
 /// of a head pairs with value i + head_dim / 2, as in the Llama and Qwen models of Hugging Face.
 /// Both turn by the angle whose cosine and sine are cos[pos][i] and sin[pos][i].
-fn rope_and_store<M : Memory>(q_out : &mut Tensor<f32, [?, ?], Memory::M>, k_cache : &mut Tensor<f16, [?, ?, ?], Memory::M>, v_cache : &mut Tensor<f16, [?, ?, ?], Memory::M>, q : &Tensor<f32, [?, ?], Memory::M>, k : &Tensor<f32, [?, ?], Memory::M>, v : &Tensor<f32, [?, ?], Memory::M>, cos : &Tensor<f32, [?, ?], Memory::M>, sin : &Tensor<f32, [?, ?], Memory::M>, pos : i32, q_heads : i32, kv_heads : i32, head_dim : i32) -> void {
+pkg fn rope_and_store<M : Memory>(q_out : &mut Tensor<f32, [?, ?], Memory::M>, k_cache : &mut Tensor<f16, [?, ?, ?], Memory::M>, v_cache : &mut Tensor<f16, [?, ?, ?], Memory::M>, q : &Tensor<f32, [?, ?], Memory::M>, k : &Tensor<f32, [?, ?], Memory::M>, v : &Tensor<f32, [?, ?], Memory::M>, cos : &Tensor<f32, [?, ?], Memory::M>, sin : &Tensor<f32, [?, ?], Memory::M>, pos : i32, q_heads : i32, kv_heads : i32, head_dim : i32) -> void {
   let half = head_dim / 2;
   nn_check_heads(q.extent(0), q.extent(1), q_heads, head_dim);
   nn_check_heads(q_out.extent(0), q_out.extent(1), q_heads, head_dim);
@@ -814,7 +769,7 @@ fn rope_and_store<M : Memory>(q_out : &mut Tensor<f32, [?, ?], Memory::M>, k_cac
 /// As `rope_and_store`, after an RMSNorm over each head of q and of k: value i of a head x
 /// becomes x[i] / sqrt(mean(x^2) + eps) * norm[i], where `norm` is `q_norm` for q and `k_norm`
 /// for k. Qwen3 has these norms.
-fn norm_rope_and_store<M : Memory>(q_out : &mut Tensor<f32, [?, ?], Memory::M>, k_cache : &mut Tensor<f16, [?, ?, ?], Memory::M>, v_cache : &mut Tensor<f16, [?, ?, ?], Memory::M>, q : &Tensor<f32, [?, ?], Memory::M>, k : &Tensor<f32, [?, ?], Memory::M>, v : &Tensor<f32, [?, ?], Memory::M>, q_norm : &Tensor<bf16, [?], Memory::M>, k_norm : &Tensor<bf16, [?], Memory::M>, cos : &Tensor<f32, [?, ?], Memory::M>, sin : &Tensor<f32, [?, ?], Memory::M>, pos : i32, q_heads : i32, kv_heads : i32, head_dim : i32, eps : f32) -> void {
+pub fn norm_rope_and_store<M : Memory>(q_out : &mut Tensor<f32, [?, ?], Memory::M>, k_cache : &mut Tensor<f16, [?, ?, ?], Memory::M>, v_cache : &mut Tensor<f16, [?, ?, ?], Memory::M>, q : &Tensor<f32, [?, ?], Memory::M>, k : &Tensor<f32, [?, ?], Memory::M>, v : &Tensor<f32, [?, ?], Memory::M>, q_norm : &Tensor<bf16, [?], Memory::M>, k_norm : &Tensor<bf16, [?], Memory::M>, cos : &Tensor<f32, [?, ?], Memory::M>, sin : &Tensor<f32, [?, ?], Memory::M>, pos : i32, q_heads : i32, kv_heads : i32, head_dim : i32, eps : f32) -> void {
   let half = head_dim / 2;
   nn_check_heads(q.extent(0), q.extent(1), q_heads, head_dim);
   nn_check_heads(q_out.extent(0), q_out.extent(1), q_heads, head_dim);
