@@ -13,9 +13,10 @@ permissions:
 jobs:
   test:
     runs-on: macos-15
-    # With the tests of Qwen3.6, a run takes more than 30 minutes: a RUN line that compiles the app
-    # takes 90 to 115 s on this runner. A test that hangs stops here, not at the limit of 6 hours.
-    timeout-minutes: 60
+    # With the tests of Qwen3.6, a run takes about 50 minutes, and up to 40% more on a slow runner: a
+    # RUN line that compiles the app takes 90 to 160 s, and tests/session.vx compiles it 5 times. A
+    # test that hangs stops here, not at the limit of 6 hours.
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v7
 
