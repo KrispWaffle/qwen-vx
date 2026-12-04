@@ -654,6 +654,114 @@ class Qwen4Tests(unittest.TestCase):
                     self.assertEqual(conv_read[name][0], ref_read[name][0], name)
                     np.testing.assert_array_equal(conv_read[name][1], ref_read[name][1], name)
 
+    def test_qwen38_flash_q4_q6_from_bf16_and_from_native_fp8_hf_folder(self):
+        """Exercises qwen4_exp (Qwen3.8-Flash-Next) with 512 experts, top-10 routing, chat_template=1,
+        and verifies converting a sharded native FP8-MoE HF folder directly to q4_0_q6."""
+        hf_cfg_base = make_tiny_model.QWEN38_FLASH_CONFIG
+        hf_bf16 = make_tiny_model.tiny_qwen4_model(make_tiny_model.QWEN38_FLASH_TEXT_CONFIG)
+        cfg_bf16, t_bf16 = convert.convert_tensors(q.config_from_json(hf_cfg_base), hf_bf16)
+        self.assertEqual((cfg_bf16["arch"], cfg_bf16["chat_template"], cfg_bf16["num_experts"], cfg_bf16["experts_per_token"]), (2, 1, 512, 10))
+
+        # 1. BF16 -> q4_0_q6 roundtrip.
+        c_q4, t_q4 = q.quantize(cfg_bf16, t_bf16, "q4_0_q6")
+        v, c_read, read_q4 = write_and_read("tiny-qwen38-q4-q6.vxw", c_q4, t_q4)
+        self.assertEqual((v, c_read["arch"], c_read["weight_format"], c_read["chat_template"]), (3, 2, q.WEIGHT_FORMATS["q4_0_q6"], 1))
+        self.assertEqual((c_read["num_experts"], c_read["experts_per_token"]), (512, 10))
+        self.assertEqual(read_q4["layers.0.experts_gate_up"][0], "u4")
+        self.assertEqual(read_q4["layers.0.experts_gate_up.scale"][0], "f16")
+        self.assertEqual(read_q4["layers.0.experts_down"][0], "u4")
+        self.assertEqual(read_q4["layers.0.linear_in"][0], "u4")
+        self.assertEqual(read_q4["layers.1.qkv"][0], "u4")
+        self.assertEqual(read_q4["layers.1.ple.ngram"][0], "f8e4m3")
+        self.assertEqual(read_q4["layers.1.ple.key_proj"][0], "u4")
+        self.assertEqual(read_q4["lm_head"][0], "u4")
+        self.assertEqual(read_q4["lm_head.high"][0], "u2")
+        self.assertEqual(read_q4["lm_head.scale"][0], "f16")
+
+        # 2. Native sharded FP8-MoE HF checkpoint -> direct q4_0_q6 conversion (small expert count for fast shard I/O).
+        small_text = dict(make_tiny_model.QWEN38_FLASH_TEXT_CONFIG, num_experts=8, num_experts_per_tok=4)
+        small_cfg = dict(hf_cfg_base, text_config=small_text)
+        small_hf = make_tiny_model.tiny_qwen4_model(small_text)
+        sc, st = convert.convert_tensors(q.config_from_json(small_cfg), small_hf)
+        c_fp8, t_fp8 = q.quantize(sc, st, "fp8_moe")
+        with tempfile.TemporaryDirectory() as tmp:
+            fp8_path = os.path.join(tmp, "fp8.vxw")
+            q.write_weight_file(fp8_path, c_fp8, t_fp8)
+            _, fp8_read = q.read_weight_file(fp8_path)
+
+            hf_dir = os.path.join(tmp, "hf_qwen38_fp8")
+            os.makedirs(hf_dir)
+            hf_fp8_cfg = dict(small_cfg, quantization_config={"quant_method": "fp8", "weight_block_size": [128, 128]})
+            with open(os.path.join(hf_dir, "config.json"), "w") as out:
+                json.dump(hf_fp8_cfg, out)
+
+            src = "model.language_model."
+            num_experts = c_fp8["num_experts"]
+            moe_inter = c_fp8["moe_intermediate_size"]
+            hidden = c_fp8["hidden_size"]
+            shard0, shard1 = {}, {}
+            for name, entry in small_hf.items():
+                if ".mlp.experts." in name or name.endswith("ngram_embedding.weight"):
+                    continue
+                shard0[name] = entry
+            for layer in range(c_fp8["num_layers"]):
+                gu = fp8_read[f"layers.{layer}.experts_gate_up"][1].reshape(num_experts, 2 * moe_inter, hidden)
+                gu_s = fp8_read[f"layers.{layer}.experts_gate_up.scale"][1].reshape(num_experts, 2 * (moe_inter // 128), hidden // 128)
+                dn = fp8_read[f"layers.{layer}.experts_down"][1].reshape(num_experts, hidden, moe_inter)
+                dn_s = fp8_read[f"layers.{layer}.experts_down.scale"][1].reshape(num_experts, hidden // 128, moe_inter // 128)
+                for e in range(num_experts):
+                    p = f"{src}layers.{layer}.mlp.experts.{e}."
+                    shard1[p + "gate_proj.weight"] = ("f8e4m3", gu[e, :moe_inter])
+                    shard1[p + "gate_proj.weight_scale_inv"] = ("f32", gu_s[e, : moe_inter // 128])
+                    shard1[p + "up_proj.weight"] = ("f8e4m3", gu[e, moe_inter:])
+                    shard1[p + "up_proj.weight_scale_inv"] = ("f32", gu_s[e, moe_inter // 128 :])
+                    shard1[p + "down_proj.weight"] = ("f8e4m3", dn[e])
+                    shard1[p + "down_proj.weight_scale_inv"] = ("f32", dn_s[e])
+            ple_arr = fp8_read["layers.1.ple.ngram"][1]
+            ple_scale = fp8_read["layers.1.ple.ngram.scale"][1]
+            pe = f"{src}layers.1.ple.ple_embedding.ngram_embedding."
+            for idx, ch in enumerate(np.array_split(ple_arr, 4, axis=0)):
+                shard1[f"{pe}shard_{idx}.weight"] = ("f8e4m3", ch)
+            shard1[pe + "weight_scale"] = ("bf16", q.f32_to_bf16(ple_scale))
+
+            st_dtypes = {"bf16": "BF16", "f32": "F32", "f8e4m3": "F8_E4M3", "i64": "I64"}
+            weight_map = {}
+            for fname, mapping in [("model-00001-of-00002.safetensors", shard0), ("model-00002-of-00002.safetensors", shard1)]:
+                header, offset = {}, 0
+                for name, (dt, arr) in mapping.items():
+                    weight_map[name] = fname
+                    arr_c = np.ascontiguousarray(arr)
+                    header[name] = {"dtype": st_dtypes[dt], "shape": list(arr_c.shape), "data_offsets": [offset, offset + arr_c.nbytes]}
+                    offset += arr_c.nbytes
+                text = json.dumps(header).encode()
+                text += b" " * (-len(text) % 8)
+                with open(os.path.join(hf_dir, fname), "wb") as out:
+                    out.write(struct.pack("<Q", len(text)) + text)
+                    for _, arr in mapping.values():
+                        out.write(np.ascontiguousarray(arr).data)
+            with open(os.path.join(hf_dir, "model.safetensors.index.json"), "w") as out:
+                json.dump({"weight_map": weight_map}, out)
+
+            conv_cfg, conv_tensors = convert.convert(hf_dir)
+            conv_cfg, conv_tensors = q.quantize(conv_cfg, conv_tensors, "q4_0_q6")
+            out_path = os.path.join(tmp, "qwen38-from-fp8-q4q6.vxw")
+            q.write_weight_file(out_path, conv_cfg, conv_tensors)
+            got_c, got_read = q.read_weight_file(out_path)
+            self.assertEqual((got_c["weight_format"], got_c["chat_template"]), (q.WEIGHT_FORMATS["q4_0_q6"], 1))
+            # Native FP8 PLE shards must be preserved byte-for-byte untouched!
+            self.assertEqual(got_read["layers.1.ple.ngram"][0], "f8e4m3")
+            np.testing.assert_array_equal(got_read["layers.1.ple.ngram"][1], ple_arr)
+            # Experts must match dequantizing FP8 experts and quantizing to Q4_0!
+            ref_gu_f32 = q.widen(fp8_read, "layers.0.experts_gate_up")
+            ref_codes, ref_scales = q.quantize_q4_0(ref_gu_f32)
+            np.testing.assert_array_equal(got_read["layers.0.experts_gate_up"][1], ref_codes)
+            np.testing.assert_array_equal(got_read["layers.0.experts_gate_up.scale"][1], ref_scales)
+            # lm_head must match 6-bit quantization of BF16 lm_head!
+            low, high, scales = q.quantize_q6_0(q.as_f32(small_hf["lm_head.weight"]))
+            np.testing.assert_array_equal(got_read["lm_head"][1], low)
+            np.testing.assert_array_equal(got_read["lm_head.high"][1], high)
+            np.testing.assert_array_equal(got_read["lm_head.scale"][1], scales)
+
 
 if __name__ == "__main__":
     unittest.main()

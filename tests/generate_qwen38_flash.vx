@@ -1,0 +1,27 @@
+// Generates tokens of the tiny 512-expert Qwen3.8-Flash-Next (`qwen4_exp`) model
+// (`make_tiny_model.py --qwen38-flash`) on the GPU with `src/main.vx`, and compares them with
+// `scripts/reference.py`:
+// - BF16 weights (`--qwen38-flash`)
+// - FP8 MoE + FP8 PLE weights (`--qwen38-flash --fp8-moe`)
+// - Q4_0 weights + 6-bit lm_head + FP8 PLE (`--qwen38-flash --q4 --q6-lm-head`, single-H100 format)
+//
+// Exercises 512-expert top-10 `nn_top_k`, Q4_0 MoE + shared expert kernels, 6-bit `lm_head`,
+// 3:1 DeltaNet value:key heads (12:4), PLE n-gram EOS reset (token 255), and QSA sparse
+// attention past `indexer_budget` (16).
+//
+// RUN: python3 %S/../scripts/make_tiny_model.py --qwen38-flash %t-bf16.vxw > /dev/null
+// RUN: python3 %S/../scripts/reference.py %t-bf16.vxw --tokens 1,2,3,255,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24 --steps 8 > %t-bf16.reference
+// RUN: vxc %S/../src/main.vx --package qwen=%S/../src --host default --machine $VX_FLEET/$VX_MACHINE -- %t-bf16.vxw --tokens 1,2,3,255,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24 --steps 8 > %t-bf16.vx
+// RUN: python3 %S/../scripts/compare.py %t-bf16.reference %t-bf16.vx --tolerance 0.001 | FileCheck %s
+// RUN: python3 %S/../scripts/make_tiny_model.py --qwen38-flash --fp8-moe %t-fp8moe.vxw > /dev/null
+// RUN: python3 %S/../scripts/reference.py %t-fp8moe.vxw --tokens 1,2,3,255,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24 --steps 8 > %t-fp8moe.reference
+// RUN: vxc %S/../src/main.vx --package qwen=%S/../src --host default --machine $VX_FLEET/$VX_MACHINE -- %t-fp8moe.vxw --tokens 1,2,3,255,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24 --steps 8 > %t-fp8moe.vx
+// RUN: python3 %S/../scripts/compare.py %t-fp8moe.reference %t-fp8moe.vx --tolerance 0.001 | FileCheck %s --check-prefix=FP8MOE
+// RUN: python3 %S/../scripts/make_tiny_model.py --qwen38-flash --q4 --q6-lm-head %t-q4q6.vxw > /dev/null
+// RUN: python3 %S/../scripts/reference.py %t-q4q6.vxw --tokens 1,2,3,255,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24 --steps 8 > %t-q4q6.reference
+// RUN: vxc %S/../src/main.vx --package qwen=%S/../src --host default --machine $VX_FLEET/$VX_MACHINE -- %t-q4q6.vxw --tokens 1,2,3,255,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24 --steps 8 > %t-q4q6.vx
+// RUN: python3 %S/../scripts/compare.py %t-q4q6.reference %t-q4q6.vx --tolerance 0.001 | FileCheck %s --check-prefix=Q4Q6
+//
+// CHECK: 8 steps, same tokens, logits within 0.001
+// FP8MOE: 8 steps, same tokens, logits within 0.001
+// Q4Q6: 8 steps, same tokens, logits within 0.001

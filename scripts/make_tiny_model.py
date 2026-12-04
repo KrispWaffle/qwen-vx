@@ -181,6 +181,60 @@ QWEN4_CONFIG = {
     "tie_word_embeddings": False,
     "text_config": QWEN4_TEXT_CONFIG,
 }
+# Tiny Qwen3.8-Flash-Next (qwen4_exp) config: exercises 512 experts, top-10 routing, 3:1 DeltaNet
+# value:key head ratio (12:4), PLE, QSA sparse attention, and chat_template=1.
+QWEN38_FLASH_TEXT_CONFIG = {
+    "model_type": "qwen4_exp_text",
+    "hidden_size": 128,
+    "num_hidden_layers": 2,
+    "full_attention_interval": 2,
+    "layer_types": ["linear_attention", "full_attention"],
+    "num_attention_heads": 6,
+    "num_key_value_heads": 2,
+    "head_dim": 256,
+    "linear_num_key_heads": 4,
+    "linear_num_value_heads": 12,
+    "linear_key_head_dim": 128,
+    "linear_value_head_dim": 128,
+    "linear_conv_kernel_dim": 4,
+    "output_gate_type": "sigmoid",
+    "num_experts": 512,
+    "num_experts_per_tok": 10,
+    "moe_intermediate_size": 128,
+    "shared_expert_intermediate_size": 128,
+    "norm_topk_prob": True,
+    "hc_count": 4,
+    "hc_lowrank": 64,
+    "indexer_n_heads": 4,
+    "indexer_kv_heads": 1,
+    "indexer_head_dim": 128,
+    "indexer_budget": 16,
+    "indexer_compress_ratio": 4,
+    "ple_layer_ids": [2],
+    "ngram_size": 3,
+    "heads_per_ngram": 4,
+    "ple_conv_kernel_size": 4,
+    "ple_embed_dim": 256,
+    "ngram_vocab_size_base": 50,
+    "make_ngram_vocab_size_divisible_by": 16,
+    "vocab_size": 256,
+    "max_position_embeddings": 128,
+    "eos_token_id": 255,
+    "rms_norm_eps": 1e-6,
+    "hidden_act": "silu",
+    "attention_bias": False,
+    "tie_word_embeddings": False,
+    "partial_rotary_factor": 0.25,
+    "rope_parameters": {"rope_type": "default", "rope_theta": 10000000, "partial_rotary_factor": 0.25,
+                        "mrope_section": [11, 11, 10], "mrope_interleaved": True},
+    "dtype": "bfloat16",
+}
+QWEN38_FLASH_CONFIG = {
+    "architectures": ["Qwen4ExpForConditionalGeneration"],
+    "model_type": "qwen4_exp",
+    "tie_word_embeddings": False,
+    "text_config": QWEN38_FLASH_TEXT_CONFIG,
+}
 SEED = 0x2545F4914F6CDD1D
 
 
@@ -363,9 +417,9 @@ def tiny_qwen35_model(mtp=False):
     return tensors
 
 
-def tiny_qwen4_model():
-    """The tensors of the tiny Qwen4 MoE model, with Hugging Face names (bf16 + i64 PLE tables)."""
-    c = QWEN4_TEXT_CONFIG
+def tiny_qwen4_model(text_config=QWEN4_TEXT_CONFIG):
+    """The tensors of a tiny Qwen4 / Qwen3.8-Flash-Next model, with Hugging Face names (bf16 + i64 PLE tables)."""
+    c = text_config
     hidden, head_dim, inter = c["hidden_size"], c["head_dim"], c["moe_intermediate_size"]
     heads, kv_heads, experts = c["num_attention_heads"], c["num_key_value_heads"], c["num_experts"]
     hc, lr = c["hc_count"], c["hc_lowrank"]
@@ -523,27 +577,30 @@ def main():
     parser.add_argument("--moe", action="store_true", help="write the tiny mixture-of-experts model")
     parser.add_argument("--qwen35", action="store_true", help="write the tiny model with the layers of Qwen3.6-35B-A3B")
     parser.add_argument("--qwen4", action="store_true", help="write the tiny model with the layers of Qwen4-35B-A3B")
+    parser.add_argument("--qwen38-flash", action="store_true", help="write the tiny 512-expert model with the layers of Qwen3.8-Flash-Next")
     parser.add_argument("--mtp", action="store_true", help="with --qwen35, add the MTP layer of Qwen3.6-35B-A3B")
-    parser.add_argument("--hugging-face", metavar="DIR", help="also write the MoE, Qwen3.5 or Qwen4 model as a Hugging Face folder")
+    parser.add_argument("--hugging-face", metavar="DIR", help="also write the MoE, Qwen3.5, Qwen4 or Qwen3.8-Flash model as a Hugging Face folder")
     parser.add_argument("--max-positions", type=int, help="the positions of the model, 64 if not given; the weights do not change")
     parser.add_argument("--vocab-size", type=int, help="the tokens of the dense model, 256 if not given, for a bigger tokenizer; other weights come out")
     args = parser.parse_args()
-    assert sum(bool(x) for x in (args.moe, args.qwen35, args.qwen4)) <= 1, "give at most one of --moe, --qwen35, --qwen4"
-    assert not ((args.moe or args.qwen35 or args.qwen4) and args.vocab_size), "--vocab-size is for the dense model"
+    assert sum(bool(x) for x in (args.moe, args.qwen35, args.qwen4, args.qwen38_flash)) <= 1, "give at most one of --moe, --qwen35, --qwen4, --qwen38-flash"
+    assert not ((args.moe or args.qwen35 or args.qwen4 or args.qwen38_flash) and args.vocab_size), "--vocab-size is for the dense model"
     assert not args.q6_lm_head or args.q4, "--q6-lm-head needs --q4"
     assert not args.mtp or args.qwen35, "--mtp needs --qwen35"
-    if args.moe or args.qwen35 or args.qwen4:
+    if args.moe or args.qwen35 or args.qwen4 or args.qwen38_flash:
         if args.moe:
             hf_config, hf = MOE_CONFIG, tiny_moe_model()
         elif args.qwen35:
             hf_config, hf = (QWEN35_MTP_CONFIG if args.mtp else QWEN35_CONFIG), tiny_qwen35_model(args.mtp)
+        elif args.qwen38_flash:
+            hf_config, hf = QWEN38_FLASH_CONFIG, tiny_qwen4_model(QWEN38_FLASH_TEXT_CONFIG)
         else:
             hf_config, hf = QWEN4_CONFIG, tiny_qwen4_model()
         if args.hugging_face:
             write_hugging_face_folder(args.hugging_face, hf_config, hf)
         config, tensors = convert.convert_tensors(qwen_weights.config_from_json(hf_config), hf)
     else:
-        assert not args.hugging_face, "--hugging-face needs --moe, --qwen35 or --qwen4"
+        assert not args.hugging_face, "--hugging-face needs --moe, --qwen35, --qwen4 or --qwen38-flash"
         config = CONFIG if not args.vocab_size else dict(CONFIG, vocab_size=args.vocab_size)
         config, tensors = config, tiny_model(config)
     if args.max_positions:

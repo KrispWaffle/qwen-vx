@@ -261,19 +261,40 @@ fn prompt_ids(o: &Options, t: &Tokenizer) -> Vec<i32> {
   let text = if o.has_prompt { c_text(o.prompt) } else { read_text_file(o.prompt_file) };
   let arch = if o.chat { weight_file_arch(o.weights) } else { 0 };
   let full = if o.chat && arch == 2 {
-    // Qwen4 chat protocol (encoding_qwen4.py): system reasoning effort + tight <think> block.
-    let sys = if o.think {
-      c_text("<|im_start|>system
+    let tmpl = weight_file_chat_template(o.weights);
+    if tmpl == 1 {
+      // Qwen3.8-Flash-Next chat template (chat_template.jinja): xhigh system instruction + padded <think>\n.
+      if o.think {
+        let sys = c_text("<|im_start|>system
+Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.<|im_end|>
+");
+        let reply = c_text("<think>
+");
+        let with_sys = join_text(&sys, &chat_text(&text));
+        join_text(&with_sys, &reply)
+      } else {
+        let reply = c_text("<think>
+
+</think>
+
+");
+        join_text(&chat_text(&text), &reply)
+      }
+    } else {
+      // Qwen4 chat protocol (encoding_qwen4.py): system reasoning effort + tight <think> block.
+      let sys = if o.think {
+        c_text("<|im_start|>system
 Reasoning effort is set to high.<|im_end|>
 ")
-    } else {
-      c_text("<|im_start|>system
+      } else {
+        c_text("<|im_start|>system
 Reasoning effort is set to off.<|im_end|>
 ")
-    };
-    let reply = if o.think { c_text("<think>") } else { c_text("<think></think>") };
-    let with_sys = join_text(&sys, &chat_text(&text));
-    join_text(&with_sys, &reply)
+      };
+      let reply = if o.think { c_text("<think>") } else { c_text("<think></think>") };
+      let with_sys = join_text(&sys, &chat_text(&text));
+      join_text(&with_sys, &reply)
+    }
   } else if o.chat && arch == 1 {
     // The chat template of Qwen3.5 and Qwen3.6 opens the reply with a <think> block.
     let reply = if o.think {

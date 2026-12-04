@@ -19,6 +19,7 @@ import std::vec;
 import qwen::deltanet;
 import qwen::gated_attention;
 import qwen::model;
+import qwen::products;
 import qwen::simd;
 import qwen::weights;
 
@@ -778,8 +779,9 @@ fn q4_shared_gate(
   return;
 }
 
-/// Computes MoE + shared expert output into `out` (overwriting `out`). Supports BF16 and FP8
-/// routed experts (`FORMAT_FP8_MOE` / `FORMAT_FP8`) and BF16 or FP8 shared experts.
+/// Computes MoE + shared expert output into `out` (overwriting `out`). Supports BF16, FP8
+/// (`FORMAT_FP8_MOE` / `FORMAT_FP8`), and Q4_0 (`FORMAT_Q4_0` / `FORMAT_Q4_0_Q6`) routed and
+/// shared experts.
 fn moe_qwen4(
   e: &mut Experts,
   out: &mut Tensor<f32, [?], Memory::HBM>,
@@ -798,20 +800,29 @@ fn moe_qwen4(
   nn_matvec(&mut e.router_logits, &layer.router, xn, c.num_experts + 1, hidden);
   nn_top_k(&mut e.ids, &mut e.weights, &e.router_logits, c.num_experts, k);
   q4_shared_gate(shared_weight, &e.router_logits, c.num_experts);
-  if layer.shared_gate_up.dtype == F8E4M3 {
+  if layer.shared_gate_up.dtype == U4 {
+    assert(layer.shared_down.dtype == U4, "shared expert gate_up and down must have the same dtype");
+    moe_swiglu_q4_blocks(shared_mlp, &layer.shared_gate_up.codes, &layer.shared_gate_up.group_scales, shared_id, xn, 1, shared, hidden, 1);
+    moe_down_q4_add_blocks(out, &layer.shared_down.codes, &layer.shared_down.group_scales, shared_id, shared_weight, shared_mlp, 1, hidden, shared, 1);
+  } else if layer.shared_gate_up.dtype == F8E4M3 {
+    assert(layer.shared_down.dtype == F8E4M3, "shared expert gate_up and down must have the same dtype");
     nn_moe_swiglu_fp8(shared_mlp, &layer.shared_gate_up.codes, &layer.shared_gate_up.scales, shared_id, xn, 1, shared, hidden, 1);
     nn_moe_down_fp8_add(out, &layer.shared_down.codes, &layer.shared_down.scales, shared_id, shared_weight, shared_mlp, 1, hidden, shared, 1);
   } else {
-    assert(layer.shared_gate_up.dtype == BF16 && layer.shared_down.dtype == BF16, "shared expert must be bf16 or fp8");
+    assert(layer.shared_gate_up.dtype == BF16 && layer.shared_down.dtype == BF16, "shared expert must be bf16, fp8, or q4");
     nn_moe_swiglu(shared_mlp, &layer.shared_gate_up.bf16, shared_id, xn, 1, shared, hidden, 1);
     nn_moe_down_add(out, &layer.shared_down.bf16, shared_id, shared_weight, shared_mlp, 1, hidden, shared, 1);
   }
-  if layer.gate_up.dtype == F8E4M3 {
+  if layer.gate_up.dtype == U4 {
+    assert(layer.down.dtype == U4, "routed experts gate_up and down must have the same dtype");
+    moe_swiglu_q4_blocks(&mut e.mlp, &layer.gate_up.codes, &layer.gate_up.group_scales, &e.ids, xn, k, inter, hidden, c.num_experts);
+    moe_down_q4_add_blocks(out, &layer.down.codes, &layer.down.group_scales, &e.ids, &e.weights, &e.mlp, k, hidden, inter, c.num_experts);
+  } else if layer.gate_up.dtype == F8E4M3 {
     assert(layer.down.dtype == F8E4M3, "routed experts gate_up and down must have the same dtype");
     nn_moe_swiglu_fp8(&mut e.mlp, &layer.gate_up.codes, &layer.gate_up.scales, &e.ids, xn, k, inter, hidden, c.num_experts);
     nn_moe_down_fp8_add(out, &layer.down.codes, &layer.down.scales, &e.ids, &e.weights, &e.mlp, k, hidden, inter, c.num_experts);
   } else {
-    assert(layer.gate_up.dtype == BF16 && layer.down.dtype == BF16, "routed experts must be bf16 or fp8");
+    assert(layer.gate_up.dtype == BF16 && layer.down.dtype == BF16, "routed experts must be bf16, fp8, or q4");
     nn_moe_swiglu(&mut e.mlp, &layer.gate_up.bf16, &e.ids, xn, k, inter, hidden, c.num_experts);
     nn_moe_down_add(out, &layer.down.bf16, &e.ids, &e.weights, &e.mlp, k, hidden, inter, c.num_experts);
   }

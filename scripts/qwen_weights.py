@@ -150,6 +150,7 @@ CONFIG_INTS = [
     "ple_conv_kernel_size",
     "ple_embed_dim",
     "ple_vocab_size",
+    "chat_template",
 ]
 # The integers that the header of each version has room for.
 CONFIG_INT_SLOTS = {1: 16, 2: 32, 3: 48}
@@ -665,8 +666,8 @@ def quantize_fp8(matrix):
     return codes, scales
 
 
-def quantize_q4_0(matrix, importance=None):
-    """u4 codes, two in each byte, and f16 scales for a float32 matrix, in the Q4_0 of llama.cpp.
+def quantize_q4_0(matrix, importance=None, dtype="f32"):
+    """u4 codes, two in each byte, and f16 scales for a float32 (or bf16) matrix, in the Q4_0 of llama.cpp.
 
     Without `importance`, the codes round as `quantize_row_q4_0_ref` of llama.cpp rounds them. In
     each group of 32 weights of a row, the weight of the largest size gets code 0, so the scale is
@@ -686,7 +687,8 @@ def quantize_q4_0(matrix, importance=None):
     step = max(1, (1 << (24 if importance is None else 20)) // cols)
 
     def rows_from(start):
-        chunk = np.asarray(matrix[start : start + step], dtype=np.float32)
+        raw = matrix[start : start + step]
+        chunk = bf16_to_f32(raw) if dtype == "bf16" else np.asarray(raw, dtype=np.float32)
         assert np.all(np.isfinite(chunk)), "only finite values round to Q4_0 here"
         groups = chunk.reshape(len(chunk), -1, Q4_GROUP)
         if importance is None:
@@ -699,7 +701,7 @@ def quantize_q4_0(matrix, importance=None):
         scales[start : start + step] = d.reshape(len(chunk), -1).astype(np.float16)
 
     starts = range(0, rows, step)
-    if importance is None:
+    if importance is None and rows * cols < (1 << 25):
         for start in starts:
             rows_from(start)
     else:
@@ -755,8 +757,8 @@ def _q4_0_search(rows, groups, importance):
     return (codes + 8).astype(np.uint8), np.where(zero, np.float32(0), scale)
 
 
-def quantize_q6_0(matrix):
-    """6-bit codes and f16 scales for a float32 matrix: the low 4 bits of the codes as u4, two in
+def quantize_q6_0(matrix, dtype="f32"):
+    """6-bit codes and f16 scales for a float32 (or bf16) matrix: the low 4 bits of the codes as u4, two in
     each byte, their high 2 bits as u2, four in each byte, and one scale for each 32 weights of a
     row. A weight is (code - 32) times its scale, and the code is 0 to 63. Each group of 32 weights
     gets the codes and the scale that `make_qx_quants(32, 32, x, L, 1, NULL)` of llama.cpp chooses,
@@ -770,7 +772,8 @@ def quantize_q6_0(matrix):
     step = max(1, (1 << 20) // cols)
 
     def rows_from(start):
-        chunk = np.asarray(matrix[start : start + step], dtype=np.float32)
+        raw = matrix[start : start + step]
+        chunk = bf16_to_f32(raw) if dtype == "bf16" else np.asarray(raw, dtype=np.float32)
         assert np.all(np.isfinite(chunk)), "only finite values round to 6 bits here"
         q, d = _q6_0_search(chunk.reshape(len(chunk), -1, Q6_GROUP))
         q = q.reshape(len(chunk), cols)
@@ -891,28 +894,143 @@ def quantize_fp8_moe_expert(matrix, num_experts, expert_rows):
     return codes, scales
 
 
-def quantize_fp8_scalar(matrix):
+def quantize_fp8_scalar(matrix, dtype="f32"):
     """Quantize a matrix into f8e4m3 with a single scalar f32 scale [1], as Qwen4 FP8 PLE uses."""
-    values = np.asarray(matrix, dtype=np.float32)
+    values = bf16_to_f32(matrix) if dtype == "bf16" else np.asarray(matrix, dtype=np.float32)
     largest = np.float32(np.abs(values).max())
     scale = largest / np.float32(E4M3_MAX) if largest > 0 else np.float32(1.0)
     return f32_to_e4m3(values / scale), np.array([scale], dtype=np.float32)
 
 
+def _quantize_fp8_scalar_streamed(streamed):
+    """Two-pass streaming scalar FP8 quantization for a large bf16/f32 StreamedTensor (such as PLE)."""
+    cached_scale = []
+
+    def get_scale():
+        if not cached_scale:
+            largest = np.float32(0.0)
+            for chunk in streamed.chunks_fn():
+                vals = bf16_to_f32(chunk) if streamed.dtype == "bf16" else np.asarray(chunk, dtype=np.float32)
+                m = np.float32(np.abs(vals).max())
+                if m > largest:
+                    largest = m
+            cached_scale.append(largest / np.float32(E4M3_MAX) if largest > 0 else np.float32(1.0))
+        return cached_scale[0]
+
+    def chunks():
+        scale = get_scale()
+        for chunk in streamed.chunks_fn():
+            vals = bf16_to_f32(chunk) if streamed.dtype == "bf16" else np.asarray(chunk, dtype=np.float32)
+            yield f32_to_e4m3(vals / scale)
+
+    return StreamedTensor("f8e4m3", streamed.shape, chunks), (lambda: ("f32", np.array([get_scale()], dtype=np.float32)))
+
+
+def _quantize_q4_0_entry(entry, scale_entry=None, importance=None):
+    """Quantize a matrix entry (StreamedTensor or (dtype, array) or callable) to Q4_0 without
+    materializing a full-matrix float32 copy in RAM."""
+    if isinstance(entry, StreamedTensor):
+        rows, cols = entry.shape
+        assert cols % Q4_GROUP == 0, f"{cols} columns are not groups of {Q4_GROUP}"
+        if importance is not None:
+            assert importance.shape[1] == cols and rows % len(importance) == 0, f"importance {importance.shape} for {entry.shape}"
+        codes = np.empty((rows, cols // 2), dtype=np.uint8)
+        scales = np.empty((rows, cols // Q4_GROUP), dtype=np.float16)
+        src_scales = None
+        if entry.dtype == "f8e4m3":
+            assert scale_entry is not None, "f8e4m3 StreamedTensor requires a .scale entry to quantize to Q4_0"
+            src_scales = as_f32(resolve(scale_entry))
+
+        def do_chunk(chunk, row0, chunk_scales):
+            chunk_rows = chunk.shape[0]
+            if entry.dtype == "f8e4m3":
+                blocks = np.repeat(np.repeat(chunk_scales, BLOCK, axis=0)[:chunk_rows], BLOCK, axis=1)[:, :cols]
+                f32_chunk = E4M3[chunk] * blocks
+                dt = "f32"
+            else:
+                f32_chunk = chunk
+                dt = entry.dtype
+            if importance is not None:
+                block_rows = rows // len(importance)
+                first_b = row0 // block_rows
+                last_b = (row0 + chunk_rows - 1) // block_rows
+                assert first_b == last_b or (row0 % block_rows == 0 and chunk_rows % block_rows == 0)
+                chunk_imp = importance[first_b : last_b + 1]
+            else:
+                chunk_imp = None
+            c_part, s_part = quantize_q4_0(f32_chunk, chunk_imp, dtype=dt)
+            codes[row0 : row0 + chunk_rows] = c_part
+            scales[row0 : row0 + chunk_rows] = s_part
+
+        row_cursor, srow_cursor = 0, 0
+        workers = max(1, (os.cpu_count() or 1) - 2)
+        use_pool = rows * cols >= (1 << 24) and workers > 1
+        if use_pool:
+            with concurrent.futures.ThreadPoolExecutor(workers) as pool:
+                pending = []
+                for chunk in entry.chunks_fn():
+                    chunk_rows = chunk.shape[0]
+                    cs = None
+                    if src_scales is not None:
+                        chunk_srows = -(-chunk_rows // BLOCK)
+                        cs = src_scales[srow_cursor : srow_cursor + chunk_srows]
+                        srow_cursor += chunk_srows
+                    pending.append(pool.submit(do_chunk, chunk, row_cursor, cs))
+                    row_cursor += chunk_rows
+                    if len(pending) >= workers * 2:
+                        pending.pop(0).result()
+                for fut in pending:
+                    fut.result()
+        else:
+            for chunk in entry.chunks_fn():
+                chunk_rows = chunk.shape[0]
+                cs = None
+                if src_scales is not None:
+                    chunk_srows = -(-chunk_rows // BLOCK)
+                    cs = src_scales[srow_cursor : srow_cursor + chunk_srows]
+                    srow_cursor += chunk_srows
+                do_chunk(chunk, row_cursor, cs)
+                row_cursor += chunk_rows
+        assert row_cursor == rows, f"streamed {row_cursor} rows, expected {rows}"
+        if src_scales is not None:
+            assert srow_cursor == src_scales.shape[0], f"consumed {srow_cursor} scale rows, expected {src_scales.shape[0]}"
+        return codes, scales
+
+    dtype, array = resolve(entry)
+    if dtype == "f8e4m3":
+        assert scale_entry is not None, "f8e4m3 matrix requires a .scale entry to quantize to Q4_0"
+        src_scales = as_f32(resolve(scale_entry))
+        rows, cols = array.shape
+        blocks = np.repeat(np.repeat(src_scales, BLOCK, axis=0)[:rows], BLOCK, axis=1)[:, :cols]
+        return quantize_q4_0(E4M3[array] * blocks, importance)
+    return quantize_q4_0(array, importance, dtype=dtype)
+
+
 def quantize(config, tensors, weight_format, importance=None):
-    """The config and tensors of the fp8, fp8_moe, q4_0 or q4_0_q6 file for a bf16 model. A model with tied
-    embeddings gets a copy of its embedding table as `lm_head`. Each quantized matrix and its
-    scales are functions, which quantize it when `write_weight_file` gets to it. `importance`, a
-    dict from matrix name to the array of importance.py, guides the rounding of each Q4_0 matrix."""
-    assert config["weight_format"] == WEIGHT_FORMATS["bf16"], "the model is quantized already"
+    """The config and tensors of the fp8, fp8_moe, q4_0 or q4_0_q6 file for a bf16 model, or of
+    a q4_0 / q4_0_q6 file converted directly from a native fp8_moe checkpoint (such as
+    Qwen/Qwen3.8-Flash-Next-FP8). A model with tied embeddings gets a copy of its embedding table
+    as `lm_head`. Each quantized matrix and its scales are functions, which quantize it when
+    `write_weight_file` gets to it. `importance`, a dict from matrix name to the array of
+    importance.py, guides the rounding of each Q4_0 matrix."""
+    src_format = config["weight_format"]
+    assert src_format == WEIGHT_FORMATS["bf16"] or (
+        src_format == WEIGHT_FORMATS["fp8_moe"] and weight_format in ("q4_0", "q4_0_q6")
+    ), "the model is quantized already"
     tensors = dict(tensors)
     if config["tied_embeddings"]:
         tensors["lm_head"] = tensors["embed"]
     config = dict(config, weight_format=WEIGHT_FORMATS[weight_format], tied_embeddings=0)
     for name in [n for n in list(tensors) if is_quantized_matrix(config, n)]:
         dtype = matrix_dtype(config, name)
+        orig_entry = tensors[name]
+        orig_scale = tensors.get(name + ".scale")
         if is_six_bit(config, name):
-            parts = _lazy_parts(lambda entry=tensors[name]: quantize_q6_0(as_f32(resolve(entry))), 3)
+            def q6_fn(entry=orig_entry):
+                dt, arr = resolve(entry)
+                return quantize_q6_0(arr, dtype=dt)
+
+            parts = _lazy_parts(q6_fn, 3)
             tensors[name] = lambda part=parts[0]: ("u4", part())
             tensors[name + ".high"] = lambda part=parts[1]: ("u2", part())
             tensors[name + ".scale"] = lambda part=parts[2]: ("f16", part())
@@ -921,8 +1039,13 @@ def quantize(config, tensors, weight_format, importance=None):
             # An importance file need not have the MTP layer, which importance.py does not run.
             assert importance is None or name in importance or name.startswith("mtp."), f"the importance file has no {name}"
             weights = None if importance is None else importance.get(name)
-            quantizer, scale_dtype = (lambda matrix, weights=weights: quantize_q4_0(matrix, weights)), "f16"
-        elif name.endswith(".experts_gate_up"):
+            codes, scales = _lazy_pair(
+                lambda entry=orig_entry, sc=orig_scale, weights=weights: _quantize_q4_0_entry(entry, sc, weights)
+            )
+            tensors[name] = lambda codes=codes: ("u4", codes())
+            tensors[name + ".scale"] = lambda scales=scales: ("f16", scales())
+            continue
+        if name.endswith(".experts_gate_up"):
             experts, moe_inter = config["num_experts"], config["moe_intermediate_size"]
             quantizer, scale_dtype = (lambda m, e=experts * 2, r=moe_inter: quantize_fp8_moe_expert(m, e, r)), "f32"
         elif name.endswith(".experts_down"):
@@ -930,14 +1053,24 @@ def quantize(config, tensors, weight_format, importance=None):
             quantizer, scale_dtype = (lambda m, e=experts, r=hidden: quantize_fp8_moe_expert(m, e, r)), "f32"
         else:
             quantizer, scale_dtype = quantize_fp8, "f32"
-        codes, scales = _lazy_pair(lambda entry=tensors[name], quantizer=quantizer: quantizer(as_f32(resolve(entry))))
+        codes, scales = _lazy_pair(lambda entry=orig_entry, quantizer=quantizer: quantizer(as_f32(resolve(entry))))
         tensors[name] = lambda codes=codes, dtype=dtype: (dtype, codes())
         tensors[name + ".scale"] = lambda scales=scales, scale_dtype=scale_dtype: (scale_dtype, scales())
-    if weight_format in ("fp8", "fp8_moe"):
+    if weight_format in ("fp8", "fp8_moe", "q4_0", "q4_0_q6"):
         for name in [n for n in list(tensors) if n.endswith(".ple.ngram")]:
-            codes, scales = _lazy_pair(lambda entry=tensors[name]: quantize_fp8_scalar(as_f32(resolve(entry))))
-            tensors[name] = lambda codes=codes: ("f8e4m3", codes())
-            tensors[name + ".scale"] = lambda scales=scales: ("f32", scales())
+            entry = tensors[name]
+            if isinstance(entry, StreamedTensor):
+                if entry.dtype == "f8e4m3":
+                    # Native FP8 PLE shards (e.g. Qwen3.8-Flash-Next-FP8): keep streamed untouched.
+                    continue
+                tensors[name], tensors[name + ".scale"] = _quantize_fp8_scalar_streamed(entry)
+            else:
+                dt, arr = resolve(entry)
+                if dt == "f8e4m3":
+                    continue
+                codes, scales = _lazy_pair(lambda arr=arr, dt=dt: quantize_fp8_scalar(arr, dtype=dt))
+                tensors[name] = lambda codes=codes: ("f8e4m3", codes())
+                tensors[name + ".scale"] = lambda scales=scales: ("f32", scales())
     return config, tensors
 
 
@@ -981,8 +1114,8 @@ def config_from_hugging_face(model_dir):
 
 def config_from_json(hf):
     """The config of the weight file, from the `config.json` of a Qwen2, a Qwen3 MoE, a Qwen3.5
-    MoE, or a Qwen4 MoE model."""
-    if hf["model_type"] == "qwen4_moe":
+    MoE, a Qwen4 MoE, or a Qwen3.8-Flash-Next (qwen4_exp) model."""
+    if hf["model_type"] in ("qwen4_moe", "qwen4_exp"):
         return config_from_qwen4(hf)
     if hf["model_type"] == "qwen3_5_moe":
         return config_from_qwen3_5(hf)
@@ -1098,10 +1231,11 @@ def _ple_padded_vocab_size(text):
 
 
 def config_from_qwen4(hf):
-    """The config of the weight file, from the `config.json` of a Qwen4 MoE model, such as
-    Qwen4-35B-A3B or Qwen4-35B-A3B-FP8. Keeps the text model only (no vision tower or MTP yet)."""
+    """The config of the weight file, from the `config.json` of a Qwen4 MoE / Qwen3.8-Flash-Next
+    model (such as Qwen4-35B-A3B, Qwen4-35B-A3B-FP8, Qwen3.8-Flash-Next, or Qwen3.8-Flash-Next-FP8).
+    Keeps the text model only (no vision tower or MTP yet)."""
     text = hf["text_config"]
-    assert text["model_type"] == "qwen4_moe_text", f"text model_type {text['model_type']}"
+    assert text["model_type"] in ("qwen4_moe_text", "qwen4_exp_text"), f"text model_type {text['model_type']}"
     interval = text["full_attention_interval"]
     kinds = ["full_attention" if (l + 1) % interval == 0 else "linear_attention" for l in range(text["num_hidden_layers"])]
     assert text.get("layer_types", kinds) == kinds, "the layers must have full attention at every interval"
@@ -1158,6 +1292,7 @@ def config_from_qwen4(hf):
         "ple_conv_kernel_size": text.get("ple_conv_kernel_size", 0) if ple_layer_idx >= 0 else 0,
         "ple_embed_dim": text.get("ple_embed_dim", 0) if ple_layer_idx >= 0 else 0,
         "ple_vocab_size": _ple_padded_vocab_size(text) if ple_layer_idx >= 0 else 0,
+        "chat_template": 1 if hf["model_type"] == "qwen4_exp" else 0,
         "rope_theta": float(rope["rope_theta"]),
         "rms_norm_eps": float(text["rms_norm_eps"]),
     }

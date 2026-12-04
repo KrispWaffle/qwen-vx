@@ -105,6 +105,7 @@ struct Config {
   ple_conv_kernel_size : i32,
   ple_embed_dim : i32,
   ple_vocab_size : i32,
+  chat_template : i32,
   rope_theta : f64,
   rms_norm_eps : f64,
 }
@@ -700,6 +701,7 @@ fn read_config(r: &Reader) -> Config {
     ple_conv_kernel_size: v3_int(r, 36, 0),
     ple_embed_dim: v3_int(r, 37, 0),
     ple_vocab_size: v3_int(r, 38, 0),
+    chat_template: v3_int(r, 39, 0),
     rope_theta: unsafe { floats[floats_at] },
     rms_norm_eps: unsafe { floats[floats_at + 1] },
   };
@@ -711,13 +713,22 @@ fn read_config(r: &Reader) -> Config {
   return config;
 }
 
-/// The arch of the model in the weight file at `path`: 0 for `load_weights`, and 1 for
-/// `load_qwen35_weights`. It reads only the header.
+/// The arch of the model in the weight file at `path`: 0 for `load_weights`, 1 for
+/// `load_qwen35_weights`, and 2 for `load_qwen4_weights`. It reads only the header.
 pub fn weight_file_arch(path: *const i8) -> i32 {
   let r = open_weight_file(path);
   let arch = read_config(&r).arch;
   close_weight_file(&r);
   return arch;
+}
+
+/// The chat template code in the header of the weight file at `path`:
+/// 0 for Qwen4-35B-A3B (tight `<think>`), 1 for Qwen3.8-Flash-Next (`<think>\n`).
+pub fn weight_file_chat_template(path: *const i8) -> i32 {
+  let r = open_weight_file(path);
+  let chat_template = read_config(&r).chat_template;
+  close_weight_file(&r);
+  return chat_template;
 }
 
 /// A weight matrix that a layer does not have: one row of bf16 zeros.
