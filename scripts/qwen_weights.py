@@ -136,24 +136,44 @@ CONFIG_INTS = [
     "rotary_dim",
     "shared_expert_intermediate_size",
     "mtp_layers",
+    # Version 3 only (arch 2, Qwen4 MoE).
+    "hc_count",
+    "hc_lowrank",
+    "indexer_n_heads",
+    "indexer_kv_heads",
+    "indexer_head_dim",
+    "indexer_budget",
+    "indexer_compress_ratio",
+    "ple_layer_idx",
+    "ple_ngram_size",
+    "ple_heads_per_ngram",
+    "ple_conv_kernel_size",
+    "ple_embed_dim",
+    "ple_vocab_size",
 ]
 # The integers that the header of each version has room for.
-CONFIG_INT_SLOTS = {1: 16, 2: 32}
-assert len(CONFIG_INTS) <= CONFIG_INT_SLOTS[2]
+CONFIG_INT_SLOTS = {1: 16, 2: 32, 3: 48}
+assert len(CONFIG_INTS) <= CONFIG_INT_SLOTS[3]
 V1_DEFAULTS = dict.fromkeys(CONFIG_INTS[CONFIG_INT_SLOTS[1] :], 0)
-ARCHS = {"qwen": 0, "qwen3_5": 1}
-WEIGHT_FORMATS = {"bf16": 0, "fp8": 1, "q4_0": 2, "q4_0_q6": 3}
+ARCHS = {"qwen": 0, "qwen3_5": 1, "qwen4": 2}
+WEIGHT_FORMATS = {"bf16": 0, "fp8": 1, "q4_0": 2, "q4_0_q6": 3, "fp8_moe": 4}
 
-DTYPE_CODES = {"f32": 0, "bf16": 1, "f8e4m3": 2, "f16": 3, "u4": 4, "u2": 5}
+DTYPE_CODES = {"f32": 0, "bf16": 1, "f8e4m3": 2, "f16": 3, "u4": 4, "u2": 5, "i64": 7}
 DTYPE_NAMES = {code: name for name, code in DTYPE_CODES.items()}
-DTYPE_BITS = {"f32": 32, "bf16": 16, "f8e4m3": 8, "f16": 16, "u4": 4, "u2": 2}
+DTYPE_BITS = {"f32": 32, "bf16": 16, "f8e4m3": 8, "f16": 16, "u4": 4, "u2": 2, "i64": 64}
 # The NumPy array of a u4 tensor holds two codes in each uint8, so its last axis is half as long,
 # and that of a u2 tensor four, so its last axis is a quarter as long.
-STORAGE = {"f32": np.float32, "bf16": np.uint16, "f8e4m3": np.uint8, "f16": np.float16, "u4": np.uint8, "u2": np.uint8}
+STORAGE = {
+    "f32": np.float32, "bf16": np.uint16, "f8e4m3": np.uint8, "f16": np.float16,
+    "u4": np.uint8, "u2": np.uint8, "i64": np.int64,
+}
 
 # The weight matrices that an fp8 or q4_0 file quantizes. The kinds of a layer end the name.
 MATRICES = ("qkv", "attn_out", "gate_up", "down", "experts_gate_up", "experts_down", "lm_head",
-            "linear_in", "linear_out", "shared_gate_up", "shared_down", "fc")
+            "linear_in", "linear_out", "shared_gate_up", "shared_down", "fc",
+            "attn_hc_down", "attn_hc_up", "mlp_hc_down", "mlp_hc_up", "final_hc_down", "final_hc_up",
+            "idx_qk", "ple.key_proj", "ple.value_proj")
+MOE_EXPERT_MATRICES = ("experts_gate_up", "experts_down")
 BLOCK = 128
 Q4_GROUP = 32
 # A 6-bit matrix has one f16 scale for each Q6_GROUP weights of a row.
@@ -176,7 +196,21 @@ def f32_to_bf16(values):
 
 def is_matrix(name):
     """Whether an fp8 or q4_0 file quantizes the tensor `name`, and has a `<name>.scale`."""
-    return name.rsplit(".", 1)[-1] in MATRICES
+    tail = name.rsplit(".", 1)[-1]
+    if tail in MATRICES:
+        return True
+    parts = name.split(".")
+    return len(parts) >= 2 and ".".join(parts[-2:]) in MATRICES
+
+
+def is_quantized_matrix(config, name):
+    """Whether `name` is a quantized matrix with `<name>.scale` in a file with this config."""
+    weight_format = config["weight_format"]
+    if not weight_format:
+        return False
+    if weight_format == WEIGHT_FORMATS["fp8_moe"]:
+        return name.rsplit(".", 1)[-1] in MOE_EXPERT_MATRICES
+    return is_matrix(name)
 
 
 def is_six_bit(config, name):
@@ -189,6 +223,8 @@ def matrix_dtype(config, name):
     """The dtype of the weight matrix `name` in a file with this config. A 6-bit matrix is u4, the
     dtype of its low 4 bits."""
     weight_format = config["weight_format"]
+    if weight_format == WEIGHT_FORMATS["fp8_moe"]:
+        return "f8e4m3" if name.rsplit(".", 1)[-1] in MOE_EXPERT_MATRICES else "bf16"
     if weight_format == WEIGHT_FORMATS["q4_0_q6"]:
         return "u4"
     if weight_format == WEIGHT_FORMATS["q4_0"] and name != "lm_head":
@@ -197,8 +233,11 @@ def matrix_dtype(config, name):
 
 
 def file_version(config):
-    """The format version of the weight file of a model: 1 for arch 0, and 2 for arch 1."""
-    return 2 if config.get("arch", 0) else 1
+    """The format version of the weight file of a model: 1 for arch 0, 2 for arch 1, 3 for arch 2."""
+    arch = config.get("arch", 0)
+    if arch == ARCHS["qwen4"]:
+        return 3
+    return 2 if arch else 1
 
 
 def has_full_attention(config, layer):
@@ -221,14 +260,41 @@ def layer_names(config, layer, prefix=None):
     return [prefix + kind for kind in kinds]
 
 
+def qwen4_layer_names(config, layer):
+    """The names of the tensors of one layer of an arch 2 (Qwen4 MoE) model, in file order."""
+    prefix = f"layers.{layer}."
+    kinds = []
+    if config.get("ple_layer_idx", -1) == layer:
+        kinds += [
+            "ple.multipliers", "ple.head_offsets", "ple.head_vocab_sizes",
+            "ple.ngram", "ple.ngram.scale",
+            "ple.key_proj", "ple.value_proj",
+            "ple.norm_key", "ple.norm_query", "ple.norm_conv", "ple.conv",
+        ]
+    kinds += ["attn_hc_norm", "attn_hc_down", "attn_hc_up", "attn_hc_inject"]
+    if has_full_attention(config, layer):
+        kinds += ["qkv", "q_norm", "k_norm", "attn_out", "idx_qk", "idx_q_norm", "idx_k_norm"]
+    else:
+        kinds += ["linear_in", "conv", "neg_A", "dt_bias", "linear_norm", "linear_out"]
+    kinds += ["mlp_hc_norm", "mlp_hc_down", "mlp_hc_up", "mlp_hc_inject"]
+    kinds += ["router", "experts_gate_up", "experts_down"]
+    if config["shared_expert_intermediate_size"]:
+        kinds += ["shared_gate_up", "shared_down"]
+    return [prefix + kind for kind in kinds]
+
+
 def tensor_names(config):
     """The names of the tensors in the weight file, in file order."""
     assert config["weight_format"] in WEIGHT_FORMATS.values(), f"weight format {config['weight_format']}"
     assert not (config["weight_format"] and config["tied_embeddings"]), "a quantized file has its own lm_head"
+    arch = config.get("arch", 0)
     names = ["embed"]
     for layer in range(config["num_layers"]):
         prefix = f"layers.{layer}."
-        if config.get("arch", 0):
+        if arch == ARCHS["qwen4"]:
+            names += qwen4_layer_names(config, layer)
+            continue
+        if arch:
             names += layer_names(config, layer)
             continue
         names += [prefix + "attn_norm", prefix + "qkv"]
@@ -241,7 +307,10 @@ def tensor_names(config):
             names += [prefix + "router", prefix + "experts_gate_up", prefix + "experts_down"]
         else:
             names += [prefix + "gate_up", prefix + "down"]
-    names.append("final_norm")
+    if arch == ARCHS["qwen4"]:
+        names += ["final_hc_norm", "final_hc_down", "final_hc_up"]
+    else:
+        names.append("final_norm")
     if not config["tied_embeddings"]:
         names.append("lm_head")
     names += mtp_names(config)
@@ -249,7 +318,7 @@ def tensor_names(config):
         def parts(name):
             if is_six_bit(config, name):
                 return [name, name + ".high", name + ".scale"]
-            return [name, name + ".scale"] if is_matrix(name) else [name]
+            return [name, name + ".scale"] if is_quantized_matrix(config, name) else [name]
 
         names = [n for name in names for n in parts(name)]
     return names
@@ -271,12 +340,22 @@ def tensor_shapes(config):
     qkv_rows = q_rows + 2 * config["num_kv_heads"] * head_dim
     inter = config["intermediate_size"]
     experts, moe_inter = config["num_experts"], config["moe_intermediate_size"]
-    shapes = {"embed": (config["vocab_size"], hidden), "final_norm": (hidden,)}
+    arch = config.get("arch", 0)
+    shapes = {"embed": (config["vocab_size"], hidden)}
+    if arch == ARCHS["qwen4"]:
+        hc_dim = config["hc_count"] * hidden
+        lr = config["hc_lowrank"]
+        shapes.update(final_hc_norm=(hc_dim,), final_hc_down=(lr, hc_dim), final_hc_up=(hc_dim, lr))
+    else:
+        shapes["final_norm"] = (hidden,)
     if not config["tied_embeddings"]:
         shapes["lm_head"] = (config["vocab_size"], hidden)
     for layer in range(config["num_layers"]):
         prefix = f"layers.{layer}."
-        if config.get("arch", 0):
+        if arch == ARCHS["qwen4"]:
+            shapes.update(qwen4_layer_shapes(config, layer))
+            continue
+        if arch:
             shapes.update(arch1_layer_shapes(config, layer))
             continue
         shapes[prefix + "attn_norm"] = (hidden,)
@@ -300,7 +379,7 @@ def tensor_shapes(config):
                        "mtp.final_norm": (hidden,)})
         shapes.update(arch1_layer_shapes(config, 0, "mtp.layers.0."))
     if config["weight_format"]:
-        for name in [n for n in shapes if is_matrix(n)]:
+        for name in [n for n in shapes if is_quantized_matrix(config, n)]:
             rows, cols = shapes[name]
             if is_six_bit(config, name):
                 assert cols % Q6_GROUP == 0, f"{name}: {cols} columns are not groups of {Q6_GROUP}"
@@ -309,9 +388,77 @@ def tensor_shapes(config):
             elif matrix_dtype(config, name) == "u4":
                 assert cols % Q4_GROUP == 0, f"{name}: {cols} columns are not groups of {Q4_GROUP}"
                 shapes[name + ".scale"] = (rows, cols // Q4_GROUP)
+            elif name.endswith(".experts_gate_up"):
+                srows = -(-moe_inter // BLOCK)
+                shapes[name + ".scale"] = (experts * 2 * srows, -(-cols // BLOCK))
+            elif name.endswith(".experts_down"):
+                srows = -(-hidden // BLOCK)
+                shapes[name + ".scale"] = (experts * srows, -(-cols // BLOCK))
             else:
                 shapes[name + ".scale"] = (-(-rows // BLOCK), -(-cols // BLOCK))
     return shapes
+
+
+def qwen4_layer_shapes(config, layer):
+    """The shape of each tensor of one layer of an arch 2 (Qwen4 MoE) model, by name."""
+    prefix = f"layers.{layer}."
+    hidden, head_dim, q_heads = config["hidden_size"], config["head_dim"], config["num_q_heads"]
+    hc, lr = config["hc_count"], config["hc_lowrank"]
+    hc_dim = hc * hidden
+    k_total = config["linear_k_heads"] * config["linear_k_dim"]
+    v_heads = config["linear_v_heads"]
+    v_total = v_heads * config["linear_v_dim"]
+    shared = config["shared_expert_intermediate_size"]
+    shapes = {}
+    if config.get("ple_layer_idx", -1) == layer:
+        ngram = config["ple_ngram_size"]
+        ple_heads = (ngram - 1) * config["ple_heads_per_ngram"]
+        ple_embed = config["ple_embed_dim"]
+        assert ple_embed % ple_heads == 0, f"ple_embed_dim {ple_embed} not divisible by {ple_heads}"
+        shapes.update({
+            "ple.multipliers": (ngram,),
+            "ple.head_offsets": (ple_heads,),
+            "ple.head_vocab_sizes": (ple_heads,),
+            "ple.ngram": (config["ple_vocab_size"], ple_embed // ple_heads),
+            "ple.ngram.scale": (1,),
+            "ple.key_proj": (hc_dim, ple_embed),
+            "ple.value_proj": (hidden, ple_embed),
+            "ple.norm_key": (hc_dim,),
+            "ple.norm_query": (hc_dim,),
+            "ple.norm_conv": (hc_dim,),
+            "ple.conv": (hc_dim, config["ple_conv_kernel_size"]),
+        })
+    shapes.update(
+        attn_hc_norm=(hc_dim,), attn_hc_down=(lr, hc_dim), attn_hc_up=(hc_dim, lr), attn_hc_inject=(hc, hc_dim),
+        mlp_hc_norm=(hc_dim,), mlp_hc_down=(lr, hc_dim), mlp_hc_up=(hc_dim, lr), mlp_hc_inject=(hc, hc_dim),
+        router=(config["num_experts"] + (1 if shared else 0), hidden),
+        experts_gate_up=(config["num_experts"] * 2 * config["moe_intermediate_size"], hidden),
+        experts_down=(config["num_experts"] * hidden, config["moe_intermediate_size"]),
+    )
+    if shared:
+        shapes.update(shared_gate_up=(2 * shared, hidden), shared_down=(hidden, shared))
+    if has_full_attention(config, layer):
+        idx_d = config["indexer_head_dim"]
+        idx_rows = (config["indexer_n_heads"] + config["indexer_kv_heads"]) * idx_d
+        shapes.update(
+            qkv=(2 * q_heads * head_dim + 2 * config["num_kv_heads"] * head_dim, hidden),
+            q_norm=(head_dim,),
+            k_norm=(head_dim,),
+            attn_out=(hidden, q_heads * head_dim),
+            idx_qk=(idx_rows, hidden),
+            idx_q_norm=(idx_d,),
+            idx_k_norm=(idx_d,),
+        )
+    else:
+        shapes.update(
+            linear_in=(2 * k_total + 2 * v_total + 2 * v_heads, hidden),
+            conv=(2 * k_total + v_total, config["conv_width"]),
+            neg_A=(v_heads,),
+            dt_bias=(v_heads,),
+            linear_norm=(config["linear_v_dim"],),
+            linear_out=(hidden, v_total),
+        )
+    return {prefix + kind: shape for kind, shape in shapes.items()}
 
 
 def arch1_layer_shapes(config, layer, prefix=None):
@@ -365,10 +512,19 @@ def resolve(entry):
     return entry() if callable(entry) else entry
 
 
+class StreamedTensor:
+    """A large tensor written chunk by chunk along axis 0, so conversion never holds all shards at once."""
+
+    def __init__(self, dtype, shape, chunks_fn):
+        self.dtype = dtype
+        self.shape = tuple(shape)
+        self.chunks_fn = chunks_fn
+
+
 def write_weight_file(path, config, tensors):
     """Write `tensors`, a dict from name to (dtype name, numpy array), in file order. A value can
-    also be a function that returns the pair. The file then gets each tensor when it is written,
-    so that only one is in memory at a time."""
+    also be a function that returns the pair, or a StreamedTensor that yields chunks along axis 0.
+    The file then gets each tensor when it is written, so that only one is in memory at a time."""
     names = tensor_names(config)
     shapes = tensor_shapes(config)
     assert sorted(names) == sorted(tensors), "the tensors do not match the names of the config"
@@ -380,7 +536,7 @@ def write_weight_file(path, config, tensors):
     if version == 1:
         assert all(config.get(field, 0) == 0 for field in V1_DEFAULTS), "a version 1 file has no room for these fields"
     words = [version, len(names), ALIGNMENT, TABLE_OFFSET]
-    words += [int(config[field]) for field in fields]
+    words += [int(config.get(field, 0)) for field in fields]
     words += [0] * (CONFIG_INT_SLOTS[version] - len(fields))
     header[0:8] = MAGIC
     struct.pack_into(f"<{len(words)}q", header, 8, *words)
@@ -389,8 +545,28 @@ def write_weight_file(path, config, tensors):
     offset = data_start
     with open(path, "wb") as out:
         for index, name in enumerate(names):
-            dtype, array = resolve(tensors[name])
             shape = shapes[name]
+            entry_val = tensors[name]
+            if isinstance(entry_val, StreamedTensor):
+                dtype = entry_val.dtype
+                assert entry_val.shape == shape, f"{name}: streamed shape {entry_val.shape} for {shape}"
+                nbytes = int(np.prod(shape)) * DTYPE_BITS[dtype] // 8
+                dims = list(shape) + [0] * (4 - len(shape))
+                entry = name.encode("ascii").ljust(64, b"\0")
+                assert len(entry) == 64, f"{name}: the name is longer than 64 bytes"
+                entry += struct.pack("<8q", DTYPE_CODES[dtype], len(shape), *dims, offset, nbytes)
+                header[TABLE_OFFSET + index * ENTRY_BYTES : TABLE_OFFSET + (index + 1) * ENTRY_BYTES] = entry
+                out.seek(offset)
+                written = 0
+                for chunk in entry_val.chunks_fn():
+                    assert chunk.dtype == STORAGE[dtype], f"{name}: chunk storage {chunk.dtype} for {dtype}"
+                    buf = np.ascontiguousarray(chunk)
+                    out.write(buf.data)
+                    written += buf.nbytes
+                assert written == nbytes, f"{name}: streamed {written} bytes, expected {nbytes}"
+                offset += -(-nbytes // ALIGNMENT) * ALIGNMENT
+                continue
+            dtype, array = resolve(entry_val)
             assert tuple(array.shape) == storage_shape(dtype, shape), f"{name}: shape {array.shape} for {shape}"
             assert array.dtype == STORAGE[dtype], f"{name}: storage {array.dtype} for {dtype}"
             nbytes = int(np.prod(shape)) * DTYPE_BITS[dtype] // 8
@@ -665,9 +841,12 @@ def widen(tensors, name, rows=None):
     if dtype == "u4":
         group_scales = np.repeat(scales[start:stop].astype(np.float32), Q4_GROUP, axis=1)
         return (unpack_u4(array).astype(np.float32) - 8) * group_scales
-    assert dtype == "f8e4m3", f"{name}: cannot widen {dtype}"
-    blocks = np.repeat(scales[np.arange(start, stop) // BLOCK], BLOCK, axis=1)[:, : array.shape[1]]
-    return E4M3[array] * blocks
+    if dtype == "f8e4m3":
+        if scales.ndim == 1 and scales.size == 1:
+            return E4M3[array] * np.float32(scales[0])
+        blocks = np.repeat(scales[np.arange(start, stop) // BLOCK], BLOCK, axis=1)[:, : array.shape[1]]
+        return E4M3[array] * blocks
+    assert False, f"{name}: cannot widen {dtype}"
 
 
 def _lazy_parts(compute, count):
@@ -696,8 +875,32 @@ def _lazy_pair(compute):
     return _lazy_parts(compute, 2)
 
 
+def quantize_fp8_moe_expert(matrix, num_experts, expert_rows):
+    """Quantize a stacked [num_experts * expert_rows, cols] matrix expert-by-expert into f8e4m3
+    and per-expert [num_experts * ceil(expert_rows/128), ceil(cols/128)] f32 scales."""
+    rows, cols = matrix.shape
+    assert rows == num_experts * expert_rows
+    srows = -(-expert_rows // BLOCK)
+    scols = -(-cols // BLOCK)
+    codes = np.empty((rows, cols), dtype=np.uint8)
+    scales = np.empty((num_experts * srows, scols), dtype=np.float32)
+    for e in range(num_experts):
+        c_e, s_e = quantize_fp8(matrix[e * expert_rows : (e + 1) * expert_rows])
+        codes[e * expert_rows : (e + 1) * expert_rows] = c_e
+        scales[e * srows : (e + 1) * srows] = s_e
+    return codes, scales
+
+
+def quantize_fp8_scalar(matrix):
+    """Quantize a matrix into f8e4m3 with a single scalar f32 scale [1], as Qwen4 FP8 PLE uses."""
+    values = np.asarray(matrix, dtype=np.float32)
+    largest = np.float32(np.abs(values).max())
+    scale = largest / np.float32(E4M3_MAX) if largest > 0 else np.float32(1.0)
+    return f32_to_e4m3(values / scale), np.array([scale], dtype=np.float32)
+
+
 def quantize(config, tensors, weight_format, importance=None):
-    """The config and tensors of the fp8, q4_0 or q4_0_q6 file for a bf16 model. A model with tied
+    """The config and tensors of the fp8, fp8_moe, q4_0 or q4_0_q6 file for a bf16 model. A model with tied
     embeddings gets a copy of its embedding table as `lm_head`. Each quantized matrix and its
     scales are functions, which quantize it when `write_weight_file` gets to it. `importance`, a
     dict from matrix name to the array of importance.py, guides the rounding of each Q4_0 matrix."""
@@ -706,7 +909,7 @@ def quantize(config, tensors, weight_format, importance=None):
     if config["tied_embeddings"]:
         tensors["lm_head"] = tensors["embed"]
     config = dict(config, weight_format=WEIGHT_FORMATS[weight_format], tied_embeddings=0)
-    for name in [n for n in tensors if is_matrix(n)]:
+    for name in [n for n in list(tensors) if is_quantized_matrix(config, n)]:
         dtype = matrix_dtype(config, name)
         if is_six_bit(config, name):
             parts = _lazy_parts(lambda entry=tensors[name]: quantize_q6_0(as_f32(resolve(entry))), 3)
@@ -719,11 +922,22 @@ def quantize(config, tensors, weight_format, importance=None):
             assert importance is None or name in importance or name.startswith("mtp."), f"the importance file has no {name}"
             weights = None if importance is None else importance.get(name)
             quantizer, scale_dtype = (lambda matrix, weights=weights: quantize_q4_0(matrix, weights)), "f16"
+        elif name.endswith(".experts_gate_up"):
+            experts, moe_inter = config["num_experts"], config["moe_intermediate_size"]
+            quantizer, scale_dtype = (lambda m, e=experts * 2, r=moe_inter: quantize_fp8_moe_expert(m, e, r)), "f32"
+        elif name.endswith(".experts_down"):
+            experts, hidden = config["num_experts"], config["hidden_size"]
+            quantizer, scale_dtype = (lambda m, e=experts, r=hidden: quantize_fp8_moe_expert(m, e, r)), "f32"
         else:
             quantizer, scale_dtype = quantize_fp8, "f32"
         codes, scales = _lazy_pair(lambda entry=tensors[name], quantizer=quantizer: quantizer(as_f32(resolve(entry))))
         tensors[name] = lambda codes=codes, dtype=dtype: (dtype, codes())
         tensors[name + ".scale"] = lambda scales=scales, scale_dtype=scale_dtype: (scale_dtype, scales())
+    if weight_format in ("fp8", "fp8_moe"):
+        for name in [n for n in list(tensors) if n.endswith(".ple.ngram")]:
+            codes, scales = _lazy_pair(lambda entry=tensors[name]: quantize_fp8_scalar(as_f32(resolve(entry))))
+            tensors[name] = lambda codes=codes: ("f8e4m3", codes())
+            tensors[name + ".scale"] = lambda scales=scales: ("f32", scales())
     return config, tensors
 
 
@@ -736,7 +950,10 @@ def read_safetensors(model_dir):
     model_dir = Path(model_dir)
     index = model_dir / "model.safetensors.index.json"
     files = sorted(set(json.loads(index.read_text())["weight_map"].values())) if index.exists() else ["model.safetensors"]
-    storage = {"BF16": ("bf16", np.uint16), "F32": ("f32", np.float32)}
+    storage = {
+        "BF16": ("bf16", np.uint16), "F32": ("f32", np.float32),
+        "F16": ("f16", np.float16), "F8_E4M3": ("f8e4m3", np.uint8), "I64": ("i64", np.int64),
+    }
     tensors = {}
     for file in files:
         data = np.memmap(model_dir / file, dtype=np.uint8, mode="r")
@@ -745,7 +962,10 @@ def read_safetensors(model_dir):
         for name, info in header.items():
             if name == "__metadata__":
                 continue
-            assert info["dtype"] in storage, f"{name}: dtype {info['dtype']} is not supported"
+            if info["dtype"] not in storage:
+                if name.startswith("model.visual.") or name.startswith("mtp."):
+                    continue
+                assert False, f"{name}: dtype {info['dtype']} is not supported"
             dtype, numpy_type = storage[info["dtype"]]
             begin, end = info["data_offsets"]
             raw = np.frombuffer(data, dtype=numpy_type, count=(end - begin) // np.dtype(numpy_type).itemsize,
@@ -760,8 +980,10 @@ def config_from_hugging_face(model_dir):
 
 
 def config_from_json(hf):
-    """The config of the weight file, from the `config.json` of a Qwen2, a Qwen3 MoE or a Qwen3.5
-    MoE model."""
+    """The config of the weight file, from the `config.json` of a Qwen2, a Qwen3 MoE, a Qwen3.5
+    MoE, or a Qwen4 MoE model."""
+    if hf["model_type"] == "qwen4_moe":
+        return config_from_qwen4(hf)
     if hf["model_type"] == "qwen3_5_moe":
         return config_from_qwen3_5(hf)
     assert hf["model_type"] in ("qwen2", "qwen3_moe"), f"model_type {hf['model_type']} is not supported yet"
@@ -839,6 +1061,103 @@ def config_from_qwen3_5(hf):
         "rotary_dim": int(head_dim * rope.get("partial_rotary_factor", 1.0)),
         "shared_expert_intermediate_size": text["shared_expert_intermediate_size"],
         "mtp_layers": text.get("mtp_num_hidden_layers", 0),
+        "rope_theta": float(rope["rope_theta"]),
+        "rms_norm_eps": float(text["rms_norm_eps"]),
+    }
+
+
+def _is_prime(n):
+    if n < 2:
+        return False
+    if n % 2 == 0:
+        return n == 2
+    d = 3
+    while d * d <= n:
+        if n % d == 0:
+            return False
+        d += 2
+    return True
+
+
+def _ple_padded_vocab_size(text):
+    """Total padded row count of the PLE n-gram table, matching `Qwen4MoeTextNGramEmbedding`."""
+    ple_ids = text.get("ple_layer_ids") or []
+    if not ple_ids:
+        return 0
+    ngram_heads = (text["ngram_size"] - 1) * text["heads_per_ngram"]
+    base = text["ngram_vocab_size_base"]
+    prime = base - 1
+    total = 0
+    for _ in range(ngram_heads):
+        prime += 1
+        while not _is_prime(prime):
+            prime += 1
+        total += prime
+    divisor = text.get("make_ngram_vocab_size_divisible_by", 1)
+    return -(-total // divisor) * divisor
+
+
+def config_from_qwen4(hf):
+    """The config of the weight file, from the `config.json` of a Qwen4 MoE model, such as
+    Qwen4-35B-A3B or Qwen4-35B-A3B-FP8. Keeps the text model only (no vision tower or MTP yet)."""
+    text = hf["text_config"]
+    assert text["model_type"] == "qwen4_moe_text", f"text model_type {text['model_type']}"
+    interval = text["full_attention_interval"]
+    kinds = ["full_attention" if (l + 1) % interval == 0 else "linear_attention" for l in range(text["num_hidden_layers"])]
+    assert text.get("layer_types", kinds) == kinds, "the layers must have full attention at every interval"
+    assert not text.get("attention_bias", False), "Q, K and V of a Qwen4 model have no bias"
+    assert text["hidden_act"] == "silu", f"activation {text['hidden_act']}"
+    assert text.get("output_gate_type", "sigmoid") == "sigmoid", f"output_gate_type {text.get('output_gate_type')}"
+    assert text["linear_num_value_heads"] % text["linear_num_key_heads"] == 0, "v heads must share k heads evenly"
+    rope = text["rope_parameters"]
+    assert rope.get("rope_type", "default") == "default", f"RoPE type {rope.get('rope_type')}"
+    ple_ids = text.get("ple_layer_ids") or []
+    assert len(ple_ids) <= 1, f"at most one PLE layer is supported, got {ple_ids}"
+    ple_layer_idx = ple_ids[0] - 1 if ple_ids else -1
+    quant = hf.get("quantization_config") or {}
+    is_fp8_moe = quant.get("quant_method") == "fp8"
+    head_dim = text["head_dim"]
+    eos = text.get("eos_token_id")
+    return {
+        "hidden_size": text["hidden_size"],
+        "intermediate_size": 0,
+        "num_layers": text["num_hidden_layers"],
+        "num_q_heads": text["num_attention_heads"],
+        "num_kv_heads": text["num_key_value_heads"],
+        "head_dim": head_dim,
+        "vocab_size": text["vocab_size"],
+        "max_positions": text["max_position_embeddings"],
+        "tied_embeddings": int(hf.get("tie_word_embeddings", text.get("tie_word_embeddings", False))),
+        "qkv_bias": 0,
+        "eos_token_id": eos[0] if isinstance(eos, list) else eos,
+        "weight_format": WEIGHT_FORMATS["fp8_moe"] if is_fp8_moe else WEIGHT_FORMATS["bf16"],
+        "num_experts": text["num_experts"],
+        "experts_per_token": text["num_experts_per_tok"],
+        "moe_intermediate_size": text["moe_intermediate_size"],
+        "qk_norm": 1,
+        "arch": ARCHS["qwen4"],
+        "full_attention_interval": interval,
+        "linear_k_heads": text["linear_num_key_heads"],
+        "linear_v_heads": text["linear_num_value_heads"],
+        "linear_k_dim": text["linear_key_head_dim"],
+        "linear_v_dim": text["linear_value_head_dim"],
+        "conv_width": text["linear_conv_kernel_dim"],
+        "rotary_dim": int(head_dim * rope.get("partial_rotary_factor", 1.0)),
+        "shared_expert_intermediate_size": text["shared_expert_intermediate_size"],
+        "mtp_layers": 0,
+        "hc_count": text["hc_count"],
+        "hc_lowrank": text["hc_lowrank"],
+        "indexer_n_heads": text["indexer_n_heads"],
+        "indexer_kv_heads": text["indexer_kv_heads"],
+        "indexer_head_dim": text["indexer_head_dim"],
+        "indexer_budget": text["indexer_budget"],
+        "indexer_compress_ratio": text["indexer_compress_ratio"],
+        "ple_layer_idx": ple_layer_idx,
+        "ple_ngram_size": text.get("ngram_size", 0) if ple_layer_idx >= 0 else 0,
+        "ple_heads_per_ngram": text.get("heads_per_ngram", 0) if ple_layer_idx >= 0 else 0,
+        "ple_conv_kernel_size": text.get("ple_conv_kernel_size", 0) if ple_layer_idx >= 0 else 0,
+        "ple_embed_dim": text.get("ple_embed_dim", 0) if ple_layer_idx >= 0 else 0,
+        "ple_vocab_size": _ple_padded_vocab_size(text) if ple_layer_idx >= 0 else 0,
         "rope_theta": float(rope["rope_theta"]),
         "rms_norm_eps": float(text["rms_norm_eps"]),
     }

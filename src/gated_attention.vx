@@ -25,7 +25,21 @@ import qwen::simd;
 
 /// The norms and RoPE of q and k at position `pos`, and the store of k and v into the caches. Block h
 /// does head h of q, then the heads of k. `cos` and `sin` have rot / 2 values for each position.
-pub fn gated_norm_rope_and_store(q_out : &mut Tensor<f32, [?, ?], Memory::HBM>, k_cache : &mut Tensor<f16, [?, ?, ?], Memory::HBM>, v_cache : &mut Tensor<f16, [?, ?, ?], Memory::HBM>, qkvg : &Tensor<f32, [?], Memory::HBM>, q_norm : &Tensor<f32, [?], Memory::HBM>, k_norm : &Tensor<f32, [?], Memory::HBM>, cos : &Tensor<f32, [?, ?], Memory::HBM>, sin : &Tensor<f32, [?, ?], Memory::HBM>, pos : i32, q_heads : i32, kv_heads : i32, rot : i32, eps : f32) -> void {
+pub fn gated_norm_rope_and_store(
+  q_out: &mut Tensor<f32, [?, ?], Memory::HBM>,
+  k_cache: &mut Tensor<f16, [?, ?, ?], Memory::HBM>,
+  v_cache: &mut Tensor<f16, [?, ?, ?], Memory::HBM>,
+  qkvg: &Tensor<f32, [?], Memory::HBM>,
+  q_norm: &Tensor<f32, [?], Memory::HBM>,
+  k_norm: &Tensor<f32, [?], Memory::HBM>,
+  cos: &Tensor<f32, [?, ?], Memory::HBM>,
+  sin: &Tensor<f32, [?, ?], Memory::HBM>,
+  pos: i32,
+  q_heads: i32,
+  kv_heads: i32,
+  rot: i32,
+  eps: f32
+) -> void {
   let half = rot / 2;
   assert(q_out.extent(0) == q_heads && q_out.extent(1) == 256, "gated_norm_rope_and_store: q_out must be [q_heads, 256]");
   assert(k_cache.extent(0) > pos && k_cache.extent(1) == kv_heads && k_cache.extent(2) == 256 && v_cache.extent(0) > pos && v_cache.extent(1) == kv_heads && v_cache.extent(2) == 256, "gated_norm_rope_and_store: the caches must be [positions, kv_heads, 256] with a row for pos");
@@ -80,7 +94,17 @@ pub fn gated_norm_rope_and_store(q_out : &mut Tensor<f32, [?, ?], Memory::HBM>, 
 
 /// The attention of the token at position `pos`, times sigmoid(gate): y[h * 256 + d] for each head
 /// h of q. `part` is scratch space from `gated_attention_scratch`.
-pub fn gated_attention(y : &mut Tensor<f32, [?], Memory::HBM>, part : &mut Tensor<f32, [?, ?, ?], Memory::HBM>, q : &Tensor<f32, [?, ?], Memory::HBM>, k_cache : &Tensor<f16, [?, ?, ?], Memory::HBM>, v_cache : &Tensor<f16, [?, ?, ?], Memory::HBM>, qkvg : &Tensor<f32, [?], Memory::HBM>, pos : i32, q_heads : i32, kv_heads : i32) -> void {
+pub fn gated_attention(
+  y: &mut Tensor<f32, [?], Memory::HBM>,
+  part: &mut Tensor<f32, [?, ?, ?], Memory::HBM>,
+  q: &Tensor<f32, [?, ?], Memory::HBM>,
+  k_cache: &Tensor<f16, [?, ?, ?], Memory::HBM>,
+  v_cache: &Tensor<f16, [?, ?, ?], Memory::HBM>,
+  qkvg: &Tensor<f32, [?], Memory::HBM>,
+  pos: i32,
+  q_heads: i32,
+  kv_heads: i32
+) -> void {
   assert(q.extent(0) == q_heads && q.extent(1) == 256 && q_heads % kv_heads == 0, "gated_attention: q must be [q_heads, 256], and q_heads a multiple of kv_heads");
   assert(k_cache.extent(0) > pos && k_cache.extent(1) == kv_heads && k_cache.extent(2) == 256 && v_cache.extent(0) > pos && v_cache.extent(1) == kv_heads && v_cache.extent(2) == 256, "gated_attention: the caches must be [positions, kv_heads, 256] with a row for pos");
   assert(part.extent(0) >= q_heads && part.extent(1) >= 64 && part.extent(2) == 260, "gated_attention: `part` is too small. Make it with gated_attention_scratch");
@@ -94,9 +118,159 @@ pub fn gated_attention(y : &mut Tensor<f32, [?], Memory::HBM>, part : &mut Tenso
   return;
 }
 
+/// Sparse gated attention over the `n_sel` KV cache rows listed in `indices[0..n_sel]` (Qwen4 QSA).
+pub fn gated_attention_sparse(
+  y: &mut Tensor<f32, [?], Memory::HBM>,
+  part: &mut Tensor<f32, [?, ?, ?], Memory::HBM>,
+  q: &Tensor<f32, [?, ?], Memory::HBM>,
+  k_cache: &Tensor<f16, [?, ?, ?], Memory::HBM>,
+  v_cache: &Tensor<f16, [?, ?, ?], Memory::HBM>,
+  qkvg: &Tensor<f32, [?], Memory::HBM>,
+  indices: &Tensor<i32, [?], Memory::HBM>,
+  n_sel: i32,
+  q_heads: i32,
+  kv_heads: i32
+) -> void {
+  assert(n_sel > 0 && indices.len() >= n_sel, "gated_attention_sparse: indices is too short");
+  assert(q.extent(0) == q_heads && q.extent(1) == 256 && q_heads % kv_heads == 0, "gated_attention_sparse: q must be [q_heads, 256]");
+  assert(part.extent(0) >= q_heads && part.extent(1) >= 64 && part.extent(2) == 260, "gated_attention_sparse: part is too small");
+  let mut nwg = 32;
+  if 2 * nwg * 32 < n_sel {
+    nwg = nwg * 2;
+  }
+  gated_attention_sparse_parts(part, q, k_cache, v_cache, indices, n_sel, q_heads, q_heads / kv_heads, nwg, 0.0625);
+  gated_attention_merge(y, part, qkvg, nwg, q_heads, (q_heads + 2 * kv_heads) * 256);
+  return;
+}
+
+fn gated_attention_sparse_parts(
+  part: &mut Tensor<f32, [?, ?, ?], Memory::HBM>,
+  q: &Tensor<f32, [?, ?], Memory::HBM>,
+  k_cache: &Tensor<f16, [?, ?, ?], Memory::HBM>,
+  v_cache: &Tensor<f16, [?, ?, ?], Memory::HBM>,
+  indices: &Tensor<i32, [?], Memory::HBM>,
+  n_sel: i32,
+  q_heads: i32,
+  group: i32,
+  nwg: i32,
+  scale: f32
+) -> void {
+  let last = n_sel - 1;
+  spawn on(Topology::Device) {
+    for h in 0..q_heads across blocks {
+      for w in 0..nwg across blocks {
+        let mut stats = unsafe { Tensor<f32, [1, 2], Memory::SMEM>::uninit() };
+        for s in 0..1 across subgroups {
+          for l in 0..32 across lanes(32) {
+            let g = h / group;
+            let d = 8 * l;
+            let q0 = q[h][d] * scale;
+            let q1 = q[h][d + 1] * scale;
+            let q2 = q[h][d + 2] * scale;
+            let q3 = q[h][d + 3] * scale;
+            let q4 = q[h][d + 4] * scale;
+            let q5 = q[h][d + 5] * scale;
+            let q6 = q[h][d + 6] * scale;
+            let q7 = q[h][d + 7] * scale;
+            let mut big : f32 = -3.0e38;
+            let mut total : f32 = 0.0;
+            let mut o0 : f32 = 0.0;
+            let mut o1 : f32 = 0.0;
+            let mut o2 : f32 = 0.0;
+            let mut o3 : f32 = 0.0;
+            let mut o4 : f32 = 0.0;
+            let mut o5 : f32 = 0.0;
+            let mut o6 : f32 = 0.0;
+            let mut o7 : f32 = 0.0;
+            let chunks = (n_sel + 31) / 32;
+            let mut c = w;
+            while c < chunks {
+              let r0 = c * 32;
+              let mut mine : f32 = -3.0e38;
+              for r in 0..32 {
+                let idx_i = r0 + r;
+                let mut kept = idx_i;
+                if idx_i > last {
+                  kept = last;
+                }
+                let kv_row = indices[kept];
+                let k0 = half4_at(k_cache, kv_row, g, d, 0);
+                let k1 = half4_at(k_cache, kv_row, g, d, 1);
+                let k2 = half4_at(k_cache, kv_row, g, d, 2);
+                let k3 = half4_at(k_cache, kv_row, g, d, 3);
+                let k4 = half4_at(k_cache, kv_row, g, d + 4, 0);
+                let k5 = half4_at(k_cache, kv_row, g, d + 4, 1);
+                let k6 = half4_at(k_cache, kv_row, g, d + 4, 2);
+                let k7 = half4_at(k_cache, kv_row, g, d + 4, 3);
+                let mut score = simd_sum(((k0 * q0 + k1 * q1) + (k2 * q2 + k3 * q3)) + ((k4 * q4 + k5 * q5) + (k6 * q6 + k7 * q7)));
+                if idx_i > last {
+                  score = -3.0e38;
+                }
+                if r == l {
+                  mine = score;
+                }
+              }
+              let top = big.max(simd_max(mine));
+              let shrink = (big - top).fast_exp();
+              let p = (mine - top).fast_exp();
+              total = total * shrink + simd_sum(p);
+              o0 = o0 * shrink;
+              o1 = o1 * shrink;
+              o2 = o2 * shrink;
+              o3 = o3 * shrink;
+              o4 = o4 * shrink;
+              o5 = o5 * shrink;
+              o6 = o6 * shrink;
+              o7 = o7 * shrink;
+              for r in 0..32 {
+                let idx_i = r0 + r;
+                let mut kept = idx_i;
+                if idx_i > last {
+                  kept = last;
+                }
+                let kv_row = indices[kept];
+                let pr = simd_value(p, r);
+                o0 = o0 + half4_at(v_cache, kv_row, g, d, 0) * pr;
+                o1 = o1 + half4_at(v_cache, kv_row, g, d, 1) * pr;
+                o2 = o2 + half4_at(v_cache, kv_row, g, d, 2) * pr;
+                o3 = o3 + half4_at(v_cache, kv_row, g, d, 3) * pr;
+                o4 = o4 + half4_at(v_cache, kv_row, g, d + 4, 0) * pr;
+                o5 = o5 + half4_at(v_cache, kv_row, g, d + 4, 1) * pr;
+                o6 = o6 + half4_at(v_cache, kv_row, g, d + 4, 2) * pr;
+                o7 = o7 + half4_at(v_cache, kv_row, g, d + 4, 3) * pr;
+              }
+              big = top;
+              c = c + nwg;
+            }
+            part[h][w][d] = o0;
+            part[h][w][d + 1] = o1;
+            part[h][w][d + 2] = o2;
+            part[h][w][d + 3] = o3;
+            part[h][w][d + 4] = o4;
+            part[h][w][d + 5] = o5;
+            part[h][w][d + 6] = o6;
+            part[h][w][d + 7] = o7;
+            if l < 2 {
+              let mut x = big;
+              if l == 1 {
+                x = total;
+              }
+              stats[s][l] = x;
+            }
+          }
+          for l in 0..2 across lanes(32) {
+            part[h][w][256 + l] = stats[s][l];
+          }
+        }
+      }
+    }
+  }
+  return;
+}
+
 /// The scratch space of `gated_attention`, on the CPU: up to 64 parts for each head of q, each the sum
 /// of V (256 values), the largest score, and the sum of the weights.
-pub fn gated_attention_scratch(q_heads : i32) -> Tensor<f32, [?, ?, ?]> {
+pub fn gated_attention_scratch(q_heads: i32) -> Tensor<f32, [?, ?, ?]> {
   return Tensor<f32>([q_heads, 64, 260]);
 }
 
@@ -105,7 +279,17 @@ pub fn gated_attention_scratch(q_heads : i32) -> Tensor<f32, [?, ?, ?]> {
 /// divided, then the largest score and the sum of the weights. For each row, the lanes add up their
 /// parts of q . k, and lane r keeps the score of row r. Each lane then takes the weight of each row
 /// from the lane that keeps it, for the sum of V.
-fn gated_attention_parts(part : &mut Tensor<f32, [?, ?, ?], Memory::HBM>, q : &Tensor<f32, [?, ?], Memory::HBM>, k_cache : &Tensor<f16, [?, ?, ?], Memory::HBM>, v_cache : &Tensor<f16, [?, ?, ?], Memory::HBM>, pos : i32, q_heads : i32, group : i32, nwg : i32, scale : f32) -> void {
+fn gated_attention_parts(
+  part: &mut Tensor<f32, [?, ?, ?], Memory::HBM>,
+  q: &Tensor<f32, [?, ?], Memory::HBM>,
+  k_cache: &Tensor<f16, [?, ?, ?], Memory::HBM>,
+  v_cache: &Tensor<f16, [?, ?, ?], Memory::HBM>,
+  pos: i32,
+  q_heads: i32,
+  group: i32,
+  nwg: i32,
+  scale: f32
+) -> void {
   spawn on(Topology::Device) {
     for h in 0..q_heads across blocks {
       for w in 0..nwg across blocks {
@@ -221,7 +405,14 @@ fn gated_attention_parts(part : &mut Tensor<f32, [?, ?, ?], Memory::HBM>, q : &T
 /// Merges the first `parts` parts of `gated_attention_parts` for each head of q, and multiplies by
 /// sigmoid of the gate, which starts at `gate_at` of `qkvg`. A block of 32 lanes does 32 values of one
 /// head, a value for each lane.
-fn gated_attention_merge(y : &mut Tensor<f32, [?], Memory::HBM>, part : &Tensor<f32, [?, ?, ?], Memory::HBM>, qkvg : &Tensor<f32, [?], Memory::HBM>, parts : i32, q_heads : i32, gate_at : i32) -> void {
+fn gated_attention_merge(
+  y: &mut Tensor<f32, [?], Memory::HBM>,
+  part: &Tensor<f32, [?, ?, ?], Memory::HBM>,
+  qkvg: &Tensor<f32, [?], Memory::HBM>,
+  parts: i32,
+  q_heads: i32,
+  gate_at: i32
+) -> void {
   spawn on(Topology::Device) {
     for h in 0..q_heads across blocks {
       for dq in 0..8 across blocks {
@@ -262,7 +453,18 @@ fn gated_attention_merge(y : &mut Tensor<f32, [?], Memory::HBM>, part : &Tensor<
 /// their rows in the caches: position t is at start + t, with q[t], qkvg[t] and y[t]. Each position
 /// gets the bits of `gated_attention` at its position, with 2 launches for all n. `part` is scratch
 /// space from `gated_attention_rows_scratch`.
-pkg fn gated_attention_rows(y : &mut Tensor<f32, [?, ?], Memory::HBM>, part : &mut Tensor<f32, [?, ?, ?, ?], Memory::HBM>, q : &Tensor<f32, [?, ?, ?], Memory::HBM>, k_cache : &Tensor<f16, [?, ?, ?], Memory::HBM>, v_cache : &Tensor<f16, [?, ?, ?], Memory::HBM>, qkvg : &Tensor<f32, [?, ?], Memory::HBM>, start : i32, n : i32, q_heads : i32, kv_heads : i32) -> void {
+pkg fn gated_attention_rows(
+  y: &mut Tensor<f32, [?, ?], Memory::HBM>,
+  part: &mut Tensor<f32, [?, ?, ?, ?], Memory::HBM>,
+  q: &Tensor<f32, [?, ?, ?], Memory::HBM>,
+  k_cache: &Tensor<f16, [?, ?, ?], Memory::HBM>,
+  v_cache: &Tensor<f16, [?, ?, ?], Memory::HBM>,
+  qkvg: &Tensor<f32, [?, ?], Memory::HBM>,
+  start: i32,
+  n: i32,
+  q_heads: i32,
+  kv_heads: i32
+) -> void {
   assert(n >= 1 && q.extent(0) >= n && q.extent(1) == q_heads && q.extent(2) == 256 && q_heads % kv_heads == 0, "gated_attention_rows: q must be [n, q_heads, 256], and q_heads a multiple of kv_heads");
   assert(k_cache.extent(0) >= start + n && k_cache.extent(1) == kv_heads && k_cache.extent(2) == 256 && v_cache.extent(0) >= start + n && v_cache.extent(1) == kv_heads && v_cache.extent(2) == 256, "gated_attention_rows: the caches must be [positions, kv_heads, 256] with rows for the n positions");
   assert(part.extent(0) >= n && part.extent(1) == q_heads && part.extent(2) >= 64 && part.extent(3) == 260, "gated_attention_rows: `part` is too small. Make it with gated_attention_rows_scratch");
@@ -273,7 +475,7 @@ pkg fn gated_attention_rows(y : &mut Tensor<f32, [?, ?], Memory::HBM>, part : &m
 }
 
 /// The scratch space of `gated_attention_rows` for up to n positions, on the CPU.
-pkg fn gated_attention_rows_scratch(n : i32, q_heads : i32) -> Tensor<f32, [?, ?, ?, ?]> {
+pkg fn gated_attention_rows_scratch(n: i32, q_heads: i32) -> Tensor<f32, [?, ?, ?, ?]> {
   return Tensor<f32>([n, q_heads, 64, 260]);
 }
 
@@ -282,12 +484,24 @@ pkg fn gated_attention_rows_scratch(n : i32, q_heads : i32) -> Tensor<f32, [?, ?
 /// with the arithmetic of block (h, w) of `gated_attention_parts`, so each position gets the bits
 /// of `gated_attention`. A block with w at or above the parts of its position writes a part that
 /// `gated_attention_merge_rows` does not read.
-fn gated_attention_parts_rows(part : &mut Tensor<f32, [?, ?, ?, ?], Memory::HBM>, q : &Tensor<f32, [?, ?, ?], Memory::HBM>, k_cache : &Tensor<f16, [?, ?, ?], Memory::HBM>, v_cache : &Tensor<f16, [?, ?, ?], Memory::HBM>, start : i32, n : i32, q_heads : i32, group : i32, scale : f32) -> void {
+fn gated_attention_parts_rows(
+  part: &mut Tensor<f32, [?, ?, ?, ?], Memory::HBM>,
+  q: &Tensor<f32, [?, ?, ?], Memory::HBM>,
+  k_cache: &Tensor<f16, [?, ?, ?], Memory::HBM>,
+  v_cache: &Tensor<f16, [?, ?, ?], Memory::HBM>,
+  start: i32,
+  n: i32,
+  q_heads: i32,
+  group: i32,
+  scale: f32
+) -> void {
   spawn on(Topology::Device) {
     for t in 0..n across blocks {
       for h in 0..q_heads across blocks {
         for w in 0..64 across blocks {
-          let mut stats = unsafe { Tensor<f32, [1, 2], Memory::SMEM>::uninit() };
+          let mut stats = unsafe {
+            Tensor<f32, [1, 2], Memory::SMEM>::uninit()
+          };
           for s in 0..1 across subgroups {
             for l in 0..32 across lanes(32) {
               let pos = start + t;
@@ -408,12 +622,22 @@ fn gated_attention_parts_rows(part : &mut Tensor<f32, [?, ?, ?, ?], Memory::HBM>
 
 /// `gated_attention_merge` for the n positions of `gated_attention_parts_rows`: y[t] and qkvg[t]
 /// are the rows of position t, at start + t.
-fn gated_attention_merge_rows(y : &mut Tensor<f32, [?, ?], Memory::HBM>, part : &Tensor<f32, [?, ?, ?, ?], Memory::HBM>, qkvg : &Tensor<f32, [?, ?], Memory::HBM>, start : i32, n : i32, q_heads : i32, gate_at : i32) -> void {
+fn gated_attention_merge_rows(
+  y: &mut Tensor<f32, [?, ?], Memory::HBM>,
+  part: &Tensor<f32, [?, ?, ?, ?], Memory::HBM>,
+  qkvg: &Tensor<f32, [?, ?], Memory::HBM>,
+  start: i32,
+  n: i32,
+  q_heads: i32,
+  gate_at: i32
+) -> void {
   spawn on(Topology::Device) {
     for t in 0..n across blocks {
       for h in 0..q_heads across blocks {
         for dq in 0..8 across blocks {
-          let mut top = unsafe { Tensor<f32, [1, 32], Memory::SMEM>::uninit() };
+          let mut top = unsafe {
+            Tensor<f32, [1, 32], Memory::SMEM>::uninit()
+          };
           for s in 0..1 across subgroups {
             for l in 0..32 across lanes(32) {
               let mut parts = 32;

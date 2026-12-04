@@ -18,17 +18,19 @@ import std::vec;
 import core::ptr;
 
 extern {
-  pkg fn strlen(s : *const i8) -> i64;
-  pub fn strcmp(a : *const i8, b : *const i8) -> i32;
+  pkg fn strlen(s: *const i8) -> i64;
+  pub fn strcmp(a: *const i8, b: *const i8) -> i32;
 }
 
 /// The bytes "VXQWEN01" at the start of the file, read as one little-endian i64.
 const MAGIC : i64 = 3544418966465239126;
-// Version 1 has room for 16 config integers, and version 2, which arch 1 uses, for 32.
+// Version 1 has room for 16 config integers, version 2 (arch 1) for 32, and version 3 (arch 2) for 48.
 const VERSION_1 : i64 = 1;
 const VERSION_2 : i64 = 2;
-// Qwen3.5 MoE, which Qwen3.6 also uses. arch 0 is Qwen2 and Qwen3 MoE.
+const VERSION_3 : i64 = 3;
+// Qwen3.5 MoE (also Qwen3.6) is arch 1; Qwen4 MoE is arch 2; Qwen2 and Qwen3 MoE are arch 0.
 const ARCH_QWEN35 : i32 = 1;
+const ARCH_QWEN4 : i32 = 2;
 const ENTRY_WORDS : i64 = 16;
 const F32 : i64 = 0;
 const BF16 : i64 = 1;
@@ -39,6 +41,8 @@ const U2 : i64 = 5;
 /// The dtype of a 6-bit matrix in a `WeightMatrix`. The file holds such a matrix as three tensors:
 /// its low 4 bits (U4), its high 2 bits (U2) and its scales (F16).
 const U6 : i64 = 6;
+/// Signed 64-bit integer tensor in a weight file (PLE hash tables of Qwen4).
+const I64_DTYPE : i64 = 7;
 /// An fp8 matrix has one f32 scale for each block of BLOCK x BLOCK weights.
 const BLOCK : i32 = 128;
 /// A Q4_0 or 6-bit matrix has one f16 scale for each GROUP weights of a row.
@@ -49,6 +53,8 @@ const FORMAT_FP8 : i32 = 1;
 const FORMAT_Q4_0 : i32 = 2;
 /// As FORMAT_Q4_0, with a 6-bit lm_head.
 const FORMAT_Q4_0_Q6 : i32 = 3;
+/// Routed MoE experts and PLE n-grams are f8e4m3, while all other weights stay bf16 (Qwen4-35B-A3B-FP8).
+const FORMAT_FP8_MOE : i32 = 4;
 
 /// The model's sizes and constants, from the header of the weight file.
 struct Config {
@@ -85,6 +91,20 @@ struct Config {
   rotary_dim : i32,
   // The MTP layers of an arch 1 model: 0 or 1, and 0 in a file without them.
   mtp_layers : i32,
+  // Version 3 fields (arch 2, Qwen4 MoE), 0 in v1/v2 files.
+  hc_count : i32,
+  hc_lowrank : i32,
+  indexer_n_heads : i32,
+  indexer_kv_heads : i32,
+  indexer_head_dim : i32,
+  indexer_budget : i32,
+  indexer_compress_ratio : i32,
+  ple_layer_idx : i32,
+  ple_ngram_size : i32,
+  ple_heads_per_ngram : i32,
+  ple_conv_kernel_size : i32,
+  ple_embed_dim : i32,
+  ple_vocab_size : i32,
   rope_theta : f64,
   rms_norm_eps : f64,
 }
@@ -191,6 +211,72 @@ struct Qwen35Weights {
   mtp : Vec<Mtp35>,
 }
 
+/// One Qwen4 hyper-connection (pre-block or final mixer).
+struct HyperConnWeights {
+  norm : Tensor<f32, [?], Memory::HBM>,
+  down : WeightMatrix,
+  up : WeightMatrix,
+  inject : Tensor<bf16, [?], Memory::HBM>,
+}
+
+/// Qwen4 PLE layer weights. The n-gram table stays host-mmap'd (`ngram_ptr`, 20.48 GB in FP8)
+/// so it does not consume GPU VRAM.
+struct PleWeights {
+  present : bool,
+  multipliers : Vec<i64>,
+  head_offsets : Vec<i64>,
+  head_vocab_sizes : Vec<i64>,
+  ngram_ptr : *mut i8,
+  ngram_rows : i64,
+  ngram_head_dim : i32,
+  ngram_is_fp8 : bool,
+  ngram_scale : f32,
+  key_proj : WeightMatrix,
+  value_proj : WeightMatrix,
+  norm_key : Tensor<f32, [?], Memory::HBM>,
+  norm_query : Tensor<f32, [?], Memory::HBM>,
+  norm_conv : Tensor<f32, [?], Memory::HBM>,
+  conv : Tensor<f32, [?], Memory::HBM>,
+}
+
+/// One decoder layer of an arch 2 (Qwen4 MoE) model, in GPU memory.
+struct Qwen4Layer {
+  full_attention : bool,
+  attn_hc : HyperConnWeights,
+  qkv : WeightMatrix,
+  q_norm : Tensor<f32, [?], Memory::HBM>,
+  k_norm : Tensor<f32, [?], Memory::HBM>,
+  attn_out : WeightMatrix,
+  idx_qk : WeightMatrix,
+  idx_q_norm : Tensor<f32, [?], Memory::HBM>,
+  idx_k_norm : Tensor<f32, [?], Memory::HBM>,
+  linear_in : WeightMatrix,
+  conv : Tensor<f32, [?], Memory::HBM>,
+  neg_a : Tensor<f32, [?], Memory::HBM>,
+  dt_bias : Tensor<f32, [?], Memory::HBM>,
+  linear_norm : Tensor<f32, [?], Memory::HBM>,
+  linear_out : WeightMatrix,
+  mlp_hc : HyperConnWeights,
+  router : Tensor<bf16, [?], Memory::HBM>,
+  gate_up : WeightMatrix,
+  down : WeightMatrix,
+  shared_gate_up : WeightMatrix,
+  shared_down : WeightMatrix,
+}
+
+/// All weights of an arch 2 (Qwen4 MoE) model. Keeps the file mmap alive when PLE is present.
+struct Qwen4Weights {
+  config : Config,
+  embed : Tensor<bf16, [?], Memory::HBM>,
+  ple : PleWeights,
+  layers : Vec<Qwen4Layer>,
+  final_hc : HyperConnWeights,
+  lm_head : WeightMatrix,
+  mmap_base : *mut i8,
+  mmap_size : i64,
+  mmap_fd : i32,
+}
+
 /// A weight file mapped into memory, and the position of the next tensor to load.
 struct Reader {
   base : *mut i8,
@@ -203,7 +289,7 @@ struct Reader {
 }
 
 /// The i64 word at `index` of the file.
-fn word(r : &Reader, index : i64) -> i64 {
+fn word(r: &Reader, index: i64) -> i64 {
   let words : *mut i64 = r.base;
   return unsafe { words[index] };
 }
@@ -211,7 +297,14 @@ fn word(r : &Reader, index : i64) -> i64 {
 /// Checks the next tensor and moves past it. Asserts that its name ends with `kind`, that it is
 /// of `dtype` with `bits` bits for each value, and that its shape is `rows` x `cols`, or [rows]
 /// when `cols` is 0. Returns the byte offset of its data in the file.
-fn next_tensor(r : &mut Reader, kind : *const i8, dtype : i64, bits : i64, rows : i32, cols : i32) -> i64 {
+fn next_tensor(
+  r: &mut Reader,
+  kind: *const i8,
+  dtype: i64,
+  bits: i64,
+  rows: i32,
+  cols: i32
+) -> i64 {
   assert(r.next < r.count, "the weight file has fewer tensors than the config needs");
   let entry = r.table / 8 + r.next * ENTRY_WORDS;
   let name : *mut i8 = offset_mut(r.base, entry * 8);
@@ -221,11 +314,7 @@ fn next_tensor(r : &mut Reader, kind : *const i8, dtype : i64, bits : i64, rows 
   let tail : *mut i8 = offset_mut(name, length - kind_length);
   assert(unsafe { strcmp(tail, kind) } == 0, "a tensor of the weight file is not the one the config needs next");
 
-  let rank : i64 = if cols == 0 {
-    1
-  } else {
-    2
-  };
+  let rank : i64 = if cols == 0 { 1 } else { 2 };
   assert(word(r, entry + 8) == dtype, "a tensor of the weight file has another dtype than the config needs");
   assert(word(r, entry + 9) == rank, "a tensor of the weight file has the wrong rank");
   assert(word(r, entry + 10) == rows as i64, "a tensor of the weight file has the wrong number of rows");
@@ -240,7 +329,7 @@ fn next_tensor(r : &mut Reader, kind : *const i8, dtype : i64, bits : i64, rows 
 }
 
 /// The number of values of a tensor of `rows` x `cols`, or of [rows] when `cols` is 0.
-fn values(rows : i32, cols : i32) -> i64 {
+fn values(rows: i32, cols: i32) -> i64 {
   if cols == 0 {
     return rows as i64;
   }
@@ -248,7 +337,12 @@ fn values(rows : i32, cols : i32) -> i64 {
 }
 
 /// Puts the next tensor, of bf16 values, in GPU memory.
-fn load_next(r : &mut Reader, kind : *const i8, rows : i32, cols : i32) -> Tensor<bf16, [?], Memory::HBM> {
+fn load_next(
+  r: &mut Reader,
+  kind: *const i8,
+  rows: i32,
+  cols: i32
+) -> Tensor<bf16, [?], Memory::HBM> {
   let offset = next_tensor(r, kind, BF16, 16, rows, cols);
   let count = values(rows, cols);
   let p : *mut bf16 = offset_mut(r.base, offset);
@@ -259,7 +353,13 @@ fn load_next(r : &mut Reader, kind : *const i8, rows : i32, cols : i32) -> Tenso
 /// Puts the next tensor, of f8e4m3, u4 or u2 codes, in GPU memory as u32 words. Word i holds
 /// the 4 codes from 4 * i, one in each byte, the 8 u4 codes from 8 * i, or the 16 u2 codes from
 /// 16 * i, from its low bits up.
-fn load_codes(r : &mut Reader, kind : *const i8, dtype : i64, rows : i32, cols : i32) -> Tensor<u32, [?], Memory::HBM> {
+fn load_codes(
+  r: &mut Reader,
+  kind: *const i8,
+  dtype: i64,
+  rows: i32,
+  cols: i32
+) -> Tensor<u32, [?], Memory::HBM> {
   let bits : i64 = if dtype == U4 {
     4
   } else if dtype == U2 {
@@ -271,12 +371,19 @@ fn load_codes(r : &mut Reader, kind : *const i8, dtype : i64, rows : i32, cols :
   let count = values(rows, cols);
   assert(count * bits % 32 == 0, "a matrix of codes is not a whole number of u32 words");
   let p : *mut u32 = offset_mut(r.base, offset);
-  let view = unsafe { tensor_view_1d(p as *const u32, (count * bits / 32) as i32) };
+  let view = unsafe {
+    tensor_view_1d(p as *const u32, (count * bits / 32) as i32)
+  };
   return transfer(&view, Memory::HBM);
 }
 
 /// Puts the next tensor, of f16 values, in GPU memory.
-fn load_f16(r : &mut Reader, kind : *const i8, rows : i32, cols : i32) -> Tensor<f16, [?], Memory::HBM> {
+fn load_f16(
+  r: &mut Reader,
+  kind: *const i8,
+  rows: i32,
+  cols: i32
+) -> Tensor<f16, [?], Memory::HBM> {
   let offset = next_tensor(r, kind, F16, 16, rows, cols);
   let count = values(rows, cols);
   let p : *mut f16 = offset_mut(r.base, offset);
@@ -286,7 +393,12 @@ fn load_f16(r : &mut Reader, kind : *const i8, rows : i32, cols : i32) -> Tensor
 
 /// Puts the next tensor, of f32 values, in GPU memory: scales, or a norm or other small tensor
 /// of arch 1.
-fn load_scales(r : &mut Reader, kind : *const i8, rows : i32, cols : i32) -> Tensor<f32, [?], Memory::HBM> {
+fn load_scales(
+  r: &mut Reader,
+  kind: *const i8,
+  rows: i32,
+  cols: i32
+) -> Tensor<f32, [?], Memory::HBM> {
   let offset = next_tensor(r, kind, F32, 32, rows, cols);
   let count = values(rows, cols);
   let p : *mut f32 = offset_mut(r.base, offset);
@@ -294,9 +406,70 @@ fn load_scales(r : &mut Reader, kind : *const i8, rows : i32, cols : i32) -> Ten
   return transfer(&view, Memory::HBM);
 }
 
+/// Like `next_tensor`, but allows > 2^31 values (used for host-mmap'd PLE n-gram tables) and
+/// accepts either `dtype_a` or `dtype_b`, writing the matched dtype into `out_dtype[0]`.
+fn next_tensor_host_2d(
+  r: &mut Reader,
+  kind: *const i8,
+  dtype_a: i64,
+  dtype_b: i64,
+  rows: i64,
+  cols: i64,
+  out_dtype: &mut Tensor<i64, [?]>
+) -> i64 {
+  assert(r.next < r.count, "the weight file has fewer tensors than the config needs");
+  let entry = r.table / 8 + r.next * ENTRY_WORDS;
+  let name : *mut i8 = offset_mut(r.base, entry * 8);
+  let length = unsafe { strlen(name) };
+  let kind_length = unsafe { strlen(kind) };
+  assert(length >= kind_length, "a tensor of the weight file is not the one the config needs next");
+  let tail : *mut i8 = offset_mut(name, length - kind_length);
+  assert(unsafe { strcmp(tail, kind) } == 0, "a tensor of the weight file is not the one the config needs next");
+  let dt = word(r, entry + 8);
+  assert(dt == dtype_a || dt == dtype_b, "a host tensor has an unexpected dtype");
+  let bits : i64 = if dt == F8E4M3 {
+    8
+  } else if dt == BF16 {
+    16
+  } else {
+    64
+  };
+  assert(word(r, entry + 9) == 2, "a host 2D tensor has the wrong rank");
+  assert(word(r, entry + 10) == rows, "a host 2D tensor has the wrong number of rows");
+  assert(word(r, entry + 11) == cols, "a host 2D tensor has the wrong number of columns");
+  let count = rows * cols;
+  let offset = word(r, entry + 14);
+  let bytes = word(r, entry + 15);
+  assert(bytes * 8 == count * bits && offset >= 0 && offset + bytes <= r.size, "a host tensor is outside the file");
+  out_dtype[0] = dt;
+  r.next = r.next + 1;
+  return offset;
+}
+
+/// Reads a small 1D i64 tensor into a host `Vec<i64>`.
+fn load_i64_host(r: &mut Reader, kind: *const i8, n: i32) -> Vec<i64> {
+  let offset = next_tensor(r, kind, I64_DTYPE, 64, n, 0);
+  let p : *mut i64 = offset_mut(r.base, offset);
+  let mut out = Vec<i64>::new();
+  for i in 0..n {
+    out.push(unsafe { p[i as i64] });
+  }
+  return out;
+}
+
+/// Reads a 1-element f32 tensor from the mapped file onto the host.
+fn load_f32_scalar_host(r: &mut Reader, kind: *const i8) -> f32 {
+  let offset = next_tensor(r, kind, F32, 32, 1, 0);
+  let p : *mut f32 = offset_mut(r.base, offset);
+  return unsafe { p[0] };
+}
+
 /// The dtype of the weight matrices of a file in `weight_format`. lm_head is f8e4m3 in a Q4_0 file,
-/// and 6-bit in a Q4_0_Q6 file.
-fn matrix_dtype(weight_format : i32, lm_head : bool) -> i64 {
+/// and 6-bit in a Q4_0_Q6 file. In `FORMAT_FP8_MOE`, only routed MoE experts are f8e4m3.
+fn matrix_dtype(weight_format: i32, lm_head: bool) -> i64 {
+  if weight_format == FORMAT_FP8_MOE {
+    return BF16;
+  }
   if weight_format == FORMAT_Q4_0_Q6 && lm_head {
     return U6;
   }
@@ -309,15 +482,60 @@ fn matrix_dtype(weight_format : i32, lm_head : bool) -> i64 {
   return F8E4M3;
 }
 
+/// The dtype of routed MoE expert matrices (`experts_gate_up` and `experts_down`).
+fn expert_matrix_dtype(weight_format: i32) -> i64 {
+  if weight_format == FORMAT_FP8_MOE || weight_format == FORMAT_FP8 {
+    return F8E4M3;
+  }
+  return matrix_dtype(weight_format, false);
+}
+
+/// Loads a stacked MoE expert weight matrix with explicit per-expert FP8 scale row count.
+fn load_expert_matrix(
+  r: &mut Reader,
+  dtype: i64,
+  kind: *const i8,
+  scale_kind: *const i8,
+  rows: i32,
+  cols: i32,
+  scale_rows: i32
+) -> WeightMatrix {
+  if dtype == F8E4M3 {
+    let codes = load_codes(r, kind, F8E4M3, rows, cols);
+    let scales = load_scales(r, scale_kind, scale_rows, (cols + BLOCK - 1) / BLOCK);
+    return WeightMatrix {
+      dtype: F8E4M3,
+      bf16: zeros(8),
+      codes: codes,
+      high: zero_words(8),
+      scales: scales,
+      group_scales: zero_f16(8)
+    };
+  }
+  return load_matrix(r, dtype, kind, scale_kind, rows, cols);
+}
+
 /// Loads the next weight matrix of `rows` x `cols` of `dtype`: bf16 values, or codes and then
 /// the tensor `scale_kind` of their scales.
-fn load_matrix(r : &mut Reader, dtype : i64, kind : *const i8, scale_kind : *const i8, rows : i32, cols : i32) -> WeightMatrix {
+fn load_matrix(
+  r: &mut Reader,
+  dtype: i64,
+  kind: *const i8,
+  scale_kind: *const i8,
+  rows: i32,
+  cols: i32
+) -> WeightMatrix {
   if dtype == U4 {
     assert(cols % GROUP == 0, "a Q4_0 matrix must have a whole number of groups in each row");
     let codes = load_codes(r, kind, U4, rows, cols);
     let scales = load_f16(r, scale_kind, rows, cols / GROUP);
     return WeightMatrix {
-      dtype: U4, bf16: zeros(8), codes: codes, high: zero_words(8), scales: zero_scales(8), group_scales: scales
+      dtype: U4,
+      bf16: zeros(8),
+      codes: codes,
+      high: zero_words(8),
+      scales: zero_scales(8),
+      group_scales: scales
     };
   }
   if dtype == U6 {
@@ -326,50 +544,65 @@ fn load_matrix(r : &mut Reader, dtype : i64, kind : *const i8, scale_kind : *con
     let high = load_codes(r, ".high", U2, rows, cols);
     let scales = load_f16(r, scale_kind, rows, cols / GROUP);
     return WeightMatrix {
-      dtype: U6, bf16: zeros(8), codes: codes, high: high, scales: zero_scales(8), group_scales: scales
+      dtype: U6,
+      bf16: zeros(8),
+      codes: codes,
+      high: high,
+      scales: zero_scales(8),
+      group_scales: scales
     };
   }
   if dtype == F8E4M3 {
     let codes = load_codes(r, kind, F8E4M3, rows, cols);
     let scales = load_scales(r, scale_kind, (rows + BLOCK - 1) / BLOCK, (cols + BLOCK - 1) / BLOCK);
     return WeightMatrix {
-      dtype: F8E4M3, bf16: zeros(8), codes: codes, high: zero_words(8), scales: scales, group_scales: zero_f16(8)
+      dtype: F8E4M3,
+      bf16: zeros(8),
+      codes: codes,
+      high: zero_words(8),
+      scales: scales,
+      group_scales: zero_f16(8)
     };
   }
   let values = load_next(r, kind, rows, cols);
   return WeightMatrix {
-    dtype: BF16, bf16: values, codes: zero_words(8), high: zero_words(8), scales: zero_scales(8), group_scales: zero_f16(8)
+    dtype: BF16,
+    bf16: values,
+    codes: zero_words(8),
+    high: zero_words(8),
+    scales: zero_scales(8),
+    group_scales: zero_f16(8)
   };
 }
 
 /// One row of zeros in GPU memory, for a tensor that a model does not have.
-fn zeros(n : i32) -> Tensor<bf16, [?], Memory::HBM> {
+fn zeros(n: i32) -> Tensor<bf16, [?], Memory::HBM> {
   return transfer(Tensor<bf16>([n]), Memory::HBM);
 }
 
 /// `zeros` for f8e4m3 codes.
-fn zero_words(n : i32) -> Tensor<u32, [?], Memory::HBM> {
+fn zero_words(n: i32) -> Tensor<u32, [?], Memory::HBM> {
   return transfer(Tensor<u32>([n]), Memory::HBM);
 }
 
 /// `zeros` for scales.
-fn zero_scales(n : i32) -> Tensor<f32, [?], Memory::HBM> {
+fn zero_scales(n: i32) -> Tensor<f32, [?], Memory::HBM> {
   return transfer(Tensor<f32>([n]), Memory::HBM);
 }
 
 /// `zeros` for f16 scales.
-fn zero_f16(n : i32) -> Tensor<f16, [?], Memory::HBM> {
+fn zero_f16(n: i32) -> Tensor<f16, [?], Memory::HBM> {
   return transfer(Tensor<f16>([n]), Memory::HBM);
 }
 
 /// Whether `p` is MAP_FAILED, the address -1 that mmap gives when it fails.
-fn map_failed(p : *mut i8) -> bool {
+fn map_failed(p: *mut i8) -> bool {
   let failed : *mut i8 = offset_mut(unsafe { 0 as *mut i8 }, -1);
   return eq(p as *const i8, failed as *const i8);
 }
 
 /// Maps the weight file at `path` into memory, and checks its magic word and version.
-fn open_weight_file(path : *const i8) -> Reader {
+fn open_weight_file(path: *const i8) -> Reader {
   let fd : i32 = unsafe { open(path, 0) };
   assert(fd >= 0, "cannot open the weight file");
   let size : i64 = unsafe { lseek(fd, 0, 2) };
@@ -377,39 +610,54 @@ fn open_weight_file(path : *const i8) -> Reader {
   let base : *mut i8 = unsafe { mmap(0 as *mut i8, size, 1, 1, fd, 0) };
   assert(!map_failed(base), "cannot map the weight file into memory");
   let mut r = Reader {
-    base: base, size: size, table: 0, count: 0, next: 0, fd: fd, version: 0
+    base: base,
+    size: size,
+    table: 0,
+    count: 0,
+    next: 0,
+    fd: fd,
+    version: 0
   };
   assert(size >= 4096 && word(&r, 0) == MAGIC, "this is not a weight file of the Qwen app");
   r.version = word(&r, 1);
-  assert(r.version == VERSION_1 || r.version == VERSION_2, "the weight file has another format version");
+  assert(r.version == VERSION_1 || r.version == VERSION_2 || r.version == VERSION_3, "the weight file has another format version");
   r.count = word(&r, 2);
   r.table = word(&r, 4);
   return r;
 }
 
 /// Unmaps the weight file. The tensors in GPU memory stay.
-fn close_weight_file(r : &Reader) -> void {
+fn close_weight_file(r: &Reader) -> void {
   unsafe { munmap(r.base, r.size); close(r.fd); }
   return;
 }
 
-/// Config integer `index` of a version 2 file, or `otherwise` in a version 1 file, which has no
-/// room for it.
-fn v2_int(r : &Reader, index : i64, otherwise : i32) -> i32 {
+/// Config integer `index` of a version 2 or 3 file, or `otherwise` in a version 1 file.
+fn v2_int(r: &Reader, index: i64, otherwise: i32) -> i32 {
   if r.version == VERSION_1 {
     return otherwise;
   }
   return word(r, 5 + index) as i32;
 }
 
+/// Config integer `index` of a version 3 file, or `otherwise` in a version 1 or 2 file.
+fn v3_int(r: &Reader, index: i64, otherwise: i32) -> i32 {
+  if r.version < VERSION_3 {
+    return otherwise;
+  }
+  return word(r, 5 + index) as i32;
+}
+
 /// The config in the header of the weight file.
-fn read_config(r : &Reader) -> Config {
+fn read_config(r: &Reader) -> Config {
   let floats : *mut f64 = r.base;
   // Words 5 and up hold the config integers, and the two f64 values follow the room for them.
   let floats_at : i64 = if r.version == VERSION_1 {
     5 + 16
-  } else {
+  } else if r.version == VERSION_2 {
     5 + 32
+  } else {
+    5 + 48
   };
   let head_dim = word(r, 10) as i32;
   let config = Config {
@@ -439,19 +687,33 @@ fn read_config(r : &Reader) -> Config {
     shared_expert_inter: v2_int(r, 24, 0),
     rotary_dim: v2_int(r, 23, head_dim),
     mtp_layers: v2_int(r, 25, 0),
+    hc_count: v3_int(r, 26, 0),
+    hc_lowrank: v3_int(r, 27, 0),
+    indexer_n_heads: v3_int(r, 28, 0),
+    indexer_kv_heads: v3_int(r, 29, 0),
+    indexer_head_dim: v3_int(r, 30, 0),
+    indexer_budget: v3_int(r, 31, 0),
+    indexer_compress_ratio: v3_int(r, 32, 0),
+    ple_layer_idx: v3_int(r, 33, -1),
+    ple_ngram_size: v3_int(r, 34, 0),
+    ple_heads_per_ngram: v3_int(r, 35, 0),
+    ple_conv_kernel_size: v3_int(r, 36, 0),
+    ple_embed_dim: v3_int(r, 37, 0),
+    ple_vocab_size: v3_int(r, 38, 0),
     rope_theta: unsafe { floats[floats_at] },
     rms_norm_eps: unsafe { floats[floats_at + 1] },
   };
-  assert(config.weight_format >= FORMAT_BF16 && config.weight_format <= FORMAT_Q4_0_Q6, "the weight file has an unknown weight format");
+  assert(config.weight_format >= FORMAT_BF16 && config.weight_format <= FORMAT_FP8_MOE, "the weight file has an unknown weight format");
   assert(config.num_experts == 0 || (config.experts_per_token > 0 && config.experts_per_token <= config.num_experts), "a model must use between 1 and all of its experts for each token");
   assert((r.version == VERSION_2) == (config.arch == ARCH_QWEN35), "an arch 1 model needs a version 2 file, and only it");
+  assert((r.version == VERSION_3) == (config.arch == ARCH_QWEN4), "an arch 2 model needs a version 3 file, and only it");
   assert(config.mtp_layers == 0 || config.mtp_layers == 1, "a model can have at most one MTP layer");
   return config;
 }
 
 /// The arch of the model in the weight file at `path`: 0 for `load_weights`, and 1 for
 /// `load_qwen35_weights`. It reads only the header.
-pub fn weight_file_arch(path : *const i8) -> i32 {
+pub fn weight_file_arch(path: *const i8) -> i32 {
   let r = open_weight_file(path);
   let arch = read_config(&r).arch;
   close_weight_file(&r);
@@ -461,12 +723,252 @@ pub fn weight_file_arch(path : *const i8) -> i32 {
 /// A weight matrix that a layer does not have: one row of bf16 zeros.
 fn empty_matrix() -> WeightMatrix {
   return WeightMatrix {
-    dtype: BF16, bf16: zeros(8), codes: zero_words(8), high: zero_words(8), scales: zero_scales(8), group_scales: zero_f16(8)
+    dtype: BF16,
+    bf16: zeros(8),
+    codes: zero_words(8),
+    high: zero_words(8),
+    scales: zero_scales(8),
+    group_scales: zero_f16(8)
+  };
+}
+
+fn empty_ple() -> PleWeights {
+  return PleWeights {
+    present: false,
+    multipliers: Vec<i64>::new(),
+    head_offsets: Vec<i64>::new(),
+    head_vocab_sizes: Vec<i64>::new(),
+    ngram_ptr: unsafe { 0 as *mut i8 },
+    ngram_rows: 0,
+    ngram_head_dim: 0,
+    ngram_is_fp8: false,
+    ngram_scale: 1.0,
+    key_proj: empty_matrix(),
+    value_proj: empty_matrix(),
+    norm_key: zero_scales(8),
+    norm_query: zero_scales(8),
+    norm_conv: zero_scales(8),
+    conv: zero_scales(8),
+  };
+}
+
+fn load_hyper_conn(
+  r: &mut Reader,
+  dtype: i64,
+  norm_kind: *const i8,
+  down_kind: *const i8,
+  down_scale: *const i8,
+  up_kind: *const i8,
+  up_scale: *const i8,
+  inject_kind: *const i8,
+  hc: i32,
+  lr: i32,
+  hc_dim: i32,
+  has_inject: bool
+) -> HyperConnWeights {
+  let norm = load_scales(r, norm_kind, hc_dim, 0);
+  let down = load_matrix(r, dtype, down_kind, down_scale, lr, hc_dim);
+  let up = load_matrix(r, dtype, up_kind, up_scale, hc_dim, lr);
+  let inject = if has_inject { load_next(r, inject_kind, hc, hc_dim) } else { zeros(8) };
+  return HyperConnWeights {
+    norm: norm,
+    down: down,
+    up: up,
+    inject: inject
+  };
+}
+
+fn load_ple(r: &mut Reader, config: &Config, dtype: i64) -> PleWeights {
+  let hidden = config.hidden_size;
+  let hc_dim = config.hc_count * hidden;
+  let ngram = config.ple_ngram_size;
+  let ple_heads = (ngram - 1) * config.ple_heads_per_ngram;
+  let ple_embed = config.ple_embed_dim;
+  let ple_hd = ple_embed / ple_heads;
+  let multipliers = load_i64_host(r, ".ple.multipliers", ngram);
+  let head_offsets = load_i64_host(r, ".ple.head_offsets", ple_heads);
+  let head_vocab_sizes = load_i64_host(r, ".ple.head_vocab_sizes", ple_heads);
+  let mut dt_box = Tensor<i64>([1]);
+  let rows = config.ple_vocab_size as i64;
+  let ngram_off = next_tensor_host_2d(r, ".ple.ngram", F8E4M3, BF16, rows, ple_hd as i64, &mut dt_box);
+  let ngram_ptr : *mut i8 = offset_mut(r.base, ngram_off);
+  let ngram_is_fp8 = dt_box[0] == F8E4M3;
+  let ngram_scale = load_f32_scalar_host(r, ".ple.ngram.scale");
+  let key_proj = load_matrix(r, dtype, ".ple.key_proj", ".ple.key_proj.scale", hc_dim, ple_embed);
+  let value_proj = load_matrix(r, dtype, ".ple.value_proj", ".ple.value_proj.scale", hidden, ple_embed);
+  let norm_key = load_scales(r, ".ple.norm_key", hc_dim, 0);
+  let norm_query = load_scales(r, ".ple.norm_query", hc_dim, 0);
+  let norm_conv = load_scales(r, ".ple.norm_conv", hc_dim, 0);
+  let conv = load_scales(r, ".ple.conv", hc_dim, config.ple_conv_kernel_size);
+  return PleWeights {
+    present: true,
+    multipliers: multipliers,
+    head_offsets: head_offsets,
+    head_vocab_sizes: head_vocab_sizes,
+    ngram_ptr: ngram_ptr,
+    ngram_rows: rows,
+    ngram_head_dim: ple_hd,
+    ngram_is_fp8: ngram_is_fp8,
+    ngram_scale: ngram_scale,
+    key_proj: key_proj,
+    value_proj: value_proj,
+    norm_key: norm_key,
+    norm_query: norm_query,
+    norm_conv: norm_conv,
+    conv: conv,
+  };
+}
+
+fn load_qwen4_layer(
+  r: &mut Reader,
+  config: &Config,
+  dtype: i64,
+  exp_dtype: i64,
+  full: bool
+) -> Qwen4Layer {
+  let hidden = config.hidden_size;
+  let hc = config.hc_count;
+  let lr = config.hc_lowrank;
+  let hc_dim = hc * hidden;
+  let head_dim = config.head_dim;
+  let heads = config.num_q_heads;
+  let idx_rows = (config.indexer_n_heads + config.indexer_kv_heads) * config.indexer_head_dim;
+  let k_total = config.linear_k_heads * config.linear_k_dim;
+  let v_heads = config.linear_v_heads;
+  let v_total = v_heads * config.linear_v_dim;
+  let experts = config.num_experts;
+  let moe_inter = config.moe_intermediate_size;
+  let shared = config.shared_expert_inter;
+
+  let attn_hc = load_hyper_conn(r, dtype, ".attn_hc_norm", ".attn_hc_down", ".attn_hc_down.scale", ".attn_hc_up", ".attn_hc_up.scale", ".attn_hc_inject", hc, lr, hc_dim, true);
+  let qkv = if full {
+    load_matrix(r, dtype, ".qkv", ".qkv.scale", 2 * heads * head_dim + 2 * config.num_kv_heads * head_dim, hidden)
+  } else {
+    empty_matrix()
+  };
+  let q_norm = if full { load_scales(r, ".q_norm", head_dim, 0) } else { zero_scales(8) };
+  let k_norm = if full { load_scales(r, ".k_norm", head_dim, 0) } else { zero_scales(8) };
+  let attn_out = if full {
+    load_matrix(r, dtype, ".attn_out", ".attn_out.scale", hidden, heads * head_dim)
+  } else {
+    empty_matrix()
+  };
+  let idx_qk = if full {
+    load_matrix(r, dtype, ".idx_qk", ".idx_qk.scale", idx_rows, hidden)
+  } else {
+    empty_matrix()
+  };
+  let idx_q_norm = if full {
+    load_scales(r, ".idx_q_norm", config.indexer_head_dim, 0)
+  } else {
+    zero_scales(8)
+  };
+  let idx_k_norm = if full {
+    load_scales(r, ".idx_k_norm", config.indexer_head_dim, 0)
+  } else {
+    zero_scales(8)
+  };
+  let linear_in = if full {
+    empty_matrix()
+  } else {
+    load_matrix(r, dtype, ".linear_in", ".linear_in.scale", 2 * k_total + 2 * v_total + 2 * v_heads, hidden)
+  };
+  let conv = if full {
+    zero_scales(8)
+  } else {
+    load_scales(r, ".conv", 2 * k_total + v_total, config.conv_width)
+  };
+  let neg_a = if full { zero_scales(8) } else { load_scales(r, ".neg_A", v_heads, 0) };
+  let dt_bias = if full { zero_scales(8) } else { load_scales(r, ".dt_bias", v_heads, 0) };
+  let linear_norm = if full {
+    zero_scales(8)
+  } else {
+    load_scales(r, ".linear_norm", config.linear_v_dim, 0)
+  };
+  let linear_out = if full {
+    empty_matrix()
+  } else {
+    load_matrix(r, dtype, ".linear_out", ".linear_out.scale", hidden, v_total)
+  };
+  let mlp_hc = load_hyper_conn(r, dtype, ".mlp_hc_norm", ".mlp_hc_down", ".mlp_hc_down.scale", ".mlp_hc_up", ".mlp_hc_up.scale", ".mlp_hc_inject", hc, lr, hc_dim, true);
+  let router = load_next(r, ".router", experts + 1, hidden);
+  let gu_srows = experts * 2 * ((moe_inter + BLOCK - 1) / BLOCK);
+  let dn_srows = experts * ((hidden + BLOCK - 1) / BLOCK);
+  let gate_up = load_expert_matrix(r, exp_dtype, ".experts_gate_up", ".experts_gate_up.scale", experts * 2 * moe_inter, hidden, gu_srows);
+  let down = load_expert_matrix(r, exp_dtype, ".experts_down", ".experts_down.scale", experts * hidden, moe_inter, dn_srows);
+  let shared_gate_up = load_matrix(r, dtype, ".shared_gate_up", ".shared_gate_up.scale", 2 * shared, hidden);
+  let shared_down = load_matrix(r, dtype, ".shared_down", ".shared_down.scale", hidden, shared);
+  return Qwen4Layer {
+    full_attention: full,
+    attn_hc: attn_hc,
+    qkv: qkv,
+    q_norm: q_norm,
+    k_norm: k_norm,
+    attn_out: attn_out,
+    idx_qk: idx_qk,
+    idx_q_norm: idx_q_norm,
+    idx_k_norm: idx_k_norm,
+    linear_in: linear_in,
+    conv: conv,
+    neg_a: neg_a,
+    dt_bias: dt_bias,
+    linear_norm: linear_norm,
+    linear_out: linear_out,
+    mlp_hc: mlp_hc,
+    router: router,
+    gate_up: gate_up,
+    down: down,
+    shared_gate_up: shared_gate_up,
+    shared_down: shared_down,
+  };
+}
+
+/// Loads the weight file at `path`, of an arch 2 (Qwen4 MoE) model, into GPU memory.
+/// Keeps the file mmap open when a PLE n-gram table is present so PLE reads directly from host mmap.
+pub fn load_qwen4_weights(path: *const i8) -> Qwen4Weights {
+  let mut r = open_weight_file(path);
+  let config = read_config(&r);
+  assert(config.arch == ARCH_QWEN4, "this weight file is not of a Qwen4 MoE model");
+  assert(config.full_attention_interval > 0 && config.num_experts > 0 && config.shared_expert_inter > 0, "a Qwen4 MoE model has full attention layers, experts and a shared expert");
+  assert(config.hc_count > 0 && config.hc_lowrank > 0, "a Qwen4 MoE model has hyper-connections");
+  assert(!config.tied_embeddings, "a Qwen4 MoE weight file has its own lm_head");
+  let hidden = config.hidden_size;
+  let hc_dim = config.hc_count * hidden;
+  let dtype = matrix_dtype(config.weight_format, false);
+  let exp_dtype = expert_matrix_dtype(config.weight_format);
+  let embed = load_next(&mut r, "embed", config.vocab_size, hidden);
+  let mut ple = empty_ple();
+  let mut layers = Vec<Qwen4Layer>::new();
+  for l in 0..config.num_layers {
+    if config.ple_layer_idx == l {
+      ple = load_ple(&mut r, &config, dtype);
+    }
+    layers.push(load_qwen4_layer(&mut r, &config, dtype, exp_dtype, (l + 1) % config.full_attention_interval == 0));
+  }
+  let final_hc = load_hyper_conn(&mut r, dtype, "final_hc_norm", "final_hc_down", "final_hc_down.scale", "final_hc_up", "final_hc_up.scale", "", config.hc_count, config.hc_lowrank, hc_dim, false);
+  let lm_head = load_matrix(&mut r, matrix_dtype(config.weight_format, true), "lm_head", "lm_head.scale", config.vocab_size, hidden);
+  assert(r.next == r.count, "the weight file has more tensors than the config needs");
+  let mmap_base = r.base;
+  let mmap_size = r.size;
+  let mmap_fd = r.fd;
+  if !ple.present {
+    close_weight_file(&r);
+  }
+  return Qwen4Weights {
+    config: config,
+    embed: embed,
+    ple: ple,
+    layers: layers,
+    final_hc: final_hc,
+    lm_head: lm_head,
+    mmap_base: mmap_base,
+    mmap_size: mmap_size,
+    mmap_fd: mmap_fd,
   };
 }
 
 /// Loads the weight file at `path`, of an arch 1 model, into GPU memory.
-pub fn load_qwen35_weights(path : *const i8) -> Qwen35Weights {
+pub fn load_qwen35_weights(path: *const i8) -> Qwen35Weights {
   let mut r = open_weight_file(path);
   let config = read_config(&r);
   assert(config.arch == ARCH_QWEN35, "this weight file is not of a Qwen3.5 MoE model; use load_weights");
@@ -499,13 +1001,18 @@ pub fn load_qwen35_weights(path : *const i8) -> Qwen35Weights {
   assert(r.next == r.count, "the weight file has more tensors than the config needs");
   close_weight_file(&r);
   return Qwen35Weights {
-    config: config, embed: embed, layers: layers, final_norm: final_norm, lm_head: lm_head, mtp: mtp
+    config: config,
+    embed: embed,
+    layers: layers,
+    final_norm: final_norm,
+    lm_head: lm_head,
+    mtp: mtp
   };
 }
 
 /// Loads the next layer of an arch 1 model, with full attention or a Gated DeltaNet. The tensors
 /// come in file order: those of the attention or the Gated DeltaNet, then those of the experts.
-fn load_qwen35_layer(r : &mut Reader, config : &Config, dtype : i64, full : bool) -> Qwen35Layer {
+fn load_qwen35_layer(r: &mut Reader, config: &Config, dtype: i64, full: bool) -> Qwen35Layer {
   let hidden = config.hidden_size;
   let head_dim = config.head_dim;
   let heads = config.num_q_heads;
@@ -521,16 +1028,8 @@ fn load_qwen35_layer(r : &mut Reader, config : &Config, dtype : i64, full : bool
   } else {
     empty_matrix()
   };
-  let q_norm = if full {
-    load_scales(r, ".q_norm", head_dim, 0)
-  } else {
-    zero_scales(8)
-  };
-  let k_norm = if full {
-    load_scales(r, ".k_norm", head_dim, 0)
-  } else {
-    zero_scales(8)
-  };
+  let q_norm = if full { load_scales(r, ".q_norm", head_dim, 0) } else { zero_scales(8) };
+  let k_norm = if full { load_scales(r, ".k_norm", head_dim, 0) } else { zero_scales(8) };
   let attn_out = if full {
     load_matrix(r, dtype, ".attn_out", ".attn_out.scale", hidden, heads * head_dim)
   } else {
@@ -546,16 +1045,8 @@ fn load_qwen35_layer(r : &mut Reader, config : &Config, dtype : i64, full : bool
   } else {
     load_scales(r, ".conv", 2 * k_total + v_total, config.conv_width)
   };
-  let neg_a = if full {
-    zero_scales(8)
-  } else {
-    load_scales(r, ".neg_A", v_heads, 0)
-  };
-  let dt_bias = if full {
-    zero_scales(8)
-  } else {
-    load_scales(r, ".dt_bias", v_heads, 0)
-  };
+  let neg_a = if full { zero_scales(8) } else { load_scales(r, ".neg_A", v_heads, 0) };
+  let dt_bias = if full { zero_scales(8) } else { load_scales(r, ".dt_bias", v_heads, 0) };
   let linear_norm = if full {
     zero_scales(8)
   } else {
@@ -595,7 +1086,7 @@ fn load_qwen35_layer(r : &mut Reader, config : &Config, dtype : i64, full : bool
 }
 
 /// Loads the weight file at `path`, of an arch 0 model, into GPU memory.
-pub fn load_weights(path : *const i8) -> Weights {
+pub fn load_weights(path: *const i8) -> Weights {
   let mut r = open_weight_file(path);
   let config = read_config(&r);
   assert(config.arch == 0, "this weight file is of a Qwen3.5 MoE model; use load_qwen35_weights");
@@ -629,11 +1120,7 @@ pub fn load_weights(path : *const i8) -> Weights {
     };
     let attn_out = load_matrix(&mut r, dtype, ".attn_out", ".attn_out.scale", hidden, q_rows);
     let mlp_norm = load_next(&mut r, ".mlp_norm", hidden, 0);
-    let router = if experts > 0 {
-      load_next(&mut r, ".router", experts, hidden)
-    } else {
-      zeros(8)
-    };
+    let router = if experts > 0 { load_next(&mut r, ".router", experts, hidden) } else { zeros(8) };
     let gate_up = if experts > 0 {
       load_matrix(&mut r, dtype, ".experts_gate_up", ".experts_gate_up.scale", experts * 2 * moe_inter, hidden)
     } else {
@@ -667,6 +1154,10 @@ pub fn load_weights(path : *const i8) -> Weights {
   assert(r.next == r.count, "the weight file has more tensors than the config needs");
   close_weight_file(&r);
   return Weights {
-    config: config, embed: embed, layers: layers, final_norm: final_norm, lm_head: lm_head
+    config: config,
+    embed: embed,
+    layers: layers,
+    final_norm: final_norm,
+    lm_head: lm_head
   };
 }

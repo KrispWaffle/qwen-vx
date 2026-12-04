@@ -68,6 +68,7 @@ SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 """
 
 import argparse
+import base64
 import json
 import struct
 import sys
@@ -195,36 +196,10 @@ def unicode_tables(marks_are_letters=False):
     return ranges(letters), ranges(numbers), WHITE_SPACE, decomposed, combining, compositions
 
 
-def build(t, any_unicode=False):
-    """The bytes of the tokenizer file for the parsed tokenizer.json `t`. With `any_unicode`, the
-    Unicode version of Python may differ from UNICODE_VERSION."""
-    assert any_unicode or unicodedata.unidata_version == UNICODE_VERSION, (
-        f"this Python has Unicode {unicodedata.unidata_version}, but the tables must have Unicode "
-        f"{UNICODE_VERSION}, as the tokenizers package has. Run the script with Python 3.14.")
-    marks_are_letters = check_structure(t)
-    to_char = bytes_to_unicode()
-    to_byte = {c: b for b, c in to_char.items()}
-    vocab = t["model"]["vocab"]
-    tokens = {}
-    for text, i in vocab.items():
-        tokens[i] = bytes(to_byte[c] for c in text)
-    added = sorted(t["added_tokens"], key=lambda a: a["id"])
-    for a in added:
-        content = a["content"].encode("utf-8")
-        assert a["id"] not in tokens or tokens[a["id"]] == content, f"the added token {a['content']} has the id of another token"
-        tokens[a["id"]] = content
-    n_tokens = max(tokens) + 1
-    byte_tokens = [vocab[to_char[b]] for b in range(256)]
-
-    # A later line of a pair overwrites an earlier one, as in `tokenizers`.
-    merges = {}
-    for rank, m in enumerate(t["model"]["merges"]):
-        left, right = m.split(" ") if isinstance(m, str) else m
-        assert left in vocab and right in vocab and left + right in vocab, f"the merge {left} {right} has a token that is not in the vocabulary"
-        merges[(vocab[left] << 20) | vocab[right]] = (rank, vocab[left + right])
+def pack_tokenizer(n_tokens, byte_tokens, tokens, merges, added, letters, numbers, spaces,
+                   decomposed, combining, compositions):
+    """Pack tokenizer tables into the VXQTOK01 binary format."""
     merge_pairs = sorted(merges)
-
-    letters, numbers, spaces, decomposed, combining, compositions = unicode_tables(marks_are_letters)
     starts, blob = [], bytearray()
     for i in range(n_tokens):
         starts.append(len(blob))
@@ -278,17 +253,115 @@ def build(t, any_unicode=False):
     return i64(header) + bytes(body)
 
 
+def build_tiktoken(tiktoken_path, config_path=None, any_unicode=False):
+    """Build the VXQTOK01 file from a Qwen4 tiktoken.model + tokenizer_config.json."""
+    assert any_unicode or unicodedata.unidata_version == UNICODE_VERSION, (
+        f"this Python has Unicode {unicodedata.unidata_version}, expected {UNICODE_VERSION}. "
+        "Pass --any-unicode to accept this Python's Unicode tables.")
+    ranks = {}
+    tokens = {}
+    with open(tiktoken_path, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            b64, rank_str = line.split()
+            raw = base64.b64decode(b64)
+            rank = int(rank_str)
+            ranks[raw] = rank
+            tokens[rank] = raw
+    byte_tokens = [ranks[bytes([b])] for b in range(256)]
+    # In tiktoken BPE, any adjacent pair (a, b) whose concatenation a + b is in ranks merges to
+    # rank(a + b) with priority rank(a + b).
+    merges = {}
+    for raw, rank in ranks.items():
+        if len(raw) < 2:
+            continue
+        for split in range(1, len(raw)):
+            a, b = raw[:split], raw[split:]
+            if a in ranks and b in ranks:
+                merges[(ranks[a] << 20) | ranks[b]] = (rank, rank)
+
+    added = []
+    stop_tokens = {"<|endoftext|>", "<|im_end|>"}
+    if config_path is not None and Path(config_path).exists():
+        cfg = json.loads(Path(config_path).read_text(encoding="utf-8"))
+        pat = cfg.get("pretokenize_regex")
+        if pat is not None:
+            assert pat in PATTERNS, f"unsupported pretokenize_regex: {pat}"
+            marks_are_letters = PATTERNS[pat]
+        else:
+            marks_are_letters = True
+        for key in ("eos_token", "pad_token"):
+            val = cfg.get(key)
+            if isinstance(val, str):
+                stop_tokens.add(val)
+        for tid_str, info in sorted(cfg.get("added_tokens_decoder", {}).items(), key=lambda kv: int(kv[0])):
+            tid = int(tid_str)
+            content = info["content"]
+            tokens[tid] = content.encode("utf-8")
+            # Mark only end-of-sequence/pad tokens as special stop tokens so <think>/<\/think> do not halt chat output.
+            added.append({"id": tid, "content": content, "special": content in stop_tokens})
+    else:
+        marks_are_letters = True
+    n_tokens = max(max(tokens) + 1, len(ranks) + 276)
+    letters, numbers, spaces, _, _, _ = unicode_tables(marks_are_letters)
+    # Qwen4 tiktoken does not apply NFC normalization; empty NFC tables signal tokenizer.vx to skip NFC.
+    return pack_tokenizer(n_tokens, byte_tokens, tokens, merges, added, letters, numbers, spaces, {}, {}, {})
+
+
+def build(t, any_unicode=False):
+    """The bytes of the tokenizer file for the parsed tokenizer.json `t`. With `any_unicode`, the
+    Unicode version of Python may differ from UNICODE_VERSION."""
+    assert any_unicode or unicodedata.unidata_version == UNICODE_VERSION, (
+        f"this Python has Unicode {unicodedata.unidata_version}, but the tables must have Unicode "
+        f"{UNICODE_VERSION}, as the tokenizers package has. Run the script with Python 3.14.")
+    marks_are_letters = check_structure(t)
+    to_char = bytes_to_unicode()
+    to_byte = {c: b for b, c in to_char.items()}
+    vocab = t["model"]["vocab"]
+    tokens = {}
+    for text, i in vocab.items():
+        tokens[i] = bytes(to_byte[c] for c in text)
+    added = sorted(t["added_tokens"], key=lambda a: a["id"])
+    for a in added:
+        content = a["content"].encode("utf-8")
+        assert a["id"] not in tokens or tokens[a["id"]] == content, f"the added token {a['content']} has the id of another token"
+        tokens[a["id"]] = content
+    n_tokens = max(tokens) + 1
+    byte_tokens = [vocab[to_char[b]] for b in range(256)]
+
+    # A later line of a pair overwrites an earlier one, as in `tokenizers`.
+    merges = {}
+    for rank, m in enumerate(t["model"]["merges"]):
+        left, right = m.split(" ") if isinstance(m, str) else m
+        assert left in vocab and right in vocab and left + right in vocab, f"the merge {left} {right} has a token that is not in the vocabulary"
+        merges[(vocab[left] << 20) | vocab[right]] = (rank, vocab[left + right])
+
+    letters, numbers, spaces, decomposed, combining, compositions = unicode_tables(marks_are_letters)
+    return pack_tokenizer(n_tokens, byte_tokens, tokens, merges, added, letters, numbers, spaces,
+                          decomposed, combining, compositions)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("model_dir", help="a Hugging Face model folder with tokenizer.json, or the file itself")
+    parser.add_argument("model_dir", help="a Hugging Face model folder with tokenizer.json or tiktoken.model, or the file itself")
     parser.add_argument("output", help="the tokenizer file to write")
     parser.add_argument("--any-unicode", action="store_true",
                         help="accept any Unicode version of Python, for a test tokenizer with no new characters")
     args = parser.parse_args()
     path = Path(args.model_dir).expanduser()
     if path.is_dir():
-        path = path / "tokenizer.json"
-    data = build(json.loads(path.read_text(encoding="utf-8")), args.any_unicode)
+        if (path / "tokenizer.json").exists():
+            data = build(json.loads((path / "tokenizer.json").read_text(encoding="utf-8")), args.any_unicode)
+        elif (path / "tiktoken.model").exists():
+            data = build_tiktoken(path / "tiktoken.model", path / "tokenizer_config.json", args.any_unicode)
+        else:
+            raise FileNotFoundError(f"neither tokenizer.json nor tiktoken.model found in {path}")
+    elif path.name == "tiktoken.model":
+        data = build_tiktoken(path, path.parent / "tokenizer_config.json", args.any_unicode)
+    else:
+        data = build(json.loads(path.read_text(encoding="utf-8")), args.any_unicode)
     Path(args.output).write_bytes(data)
     print(f"wrote {args.output}: {len(data)} bytes")
     return 0

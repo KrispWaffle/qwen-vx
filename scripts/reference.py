@@ -75,6 +75,15 @@ def rms_norm(x, weight, eps):
     return x / np.sqrt(np.mean(x * x, axis=-1, keepdims=True) + eps) * weight
 
 
+def grouped_rms_norm(x, weight, group_size, eps):
+    """RMSNorm independently over groups of `group_size` along the last axis, times `weight`."""
+    orig = x.shape
+    xg = x.reshape(*orig[:-1], -1, group_size)
+    wg = weight.reshape(-1, group_size)
+    out = xg / np.sqrt(np.mean(xg * xg, axis=-1, keepdims=True) + eps) * wg
+    return out.reshape(orig)
+
+
 def rope(x, positions, theta):
     """Rotate each head of x, shaped [tokens, heads, head_dim], by its position.
 
@@ -146,6 +155,11 @@ class Cache:
         self.values = [None] * layers
         self.conv = [None] * layers
         self.state = [None] * layers
+        self.idx_tail = [None] * layers
+        self.idx_tail_len = [0] * layers
+        self.idx_pooled_k = [None] * layers
+        self.ple_ctx = None
+        self.ple_conv = None
         self.length = 0
         for layer in range(layers):
             if not qwen_weights.has_full_attention(config, layer):
@@ -154,6 +168,15 @@ class Cache:
                 self.conv[layer] = np.zeros((config["conv_width"] - 1, channels), dtype=np.float32)
                 shape = (config["linear_v_heads"], config["linear_k_dim"], config["linear_v_dim"])
                 self.state[layer] = np.zeros(shape, dtype=np.float32)
+            elif config.get("arch", 0) == qwen_weights.ARCHS["qwen4"]:
+                cr = config["indexer_compress_ratio"]
+                self.idx_tail[layer] = np.zeros((cr, config["indexer_head_dim"]), dtype=np.float32)
+        if config.get("arch", 0) == qwen_weights.ARCHS["qwen4"] and config.get("ple_layer_idx", -1) >= 0:
+            ngram = config["ple_ngram_size"]
+            self.ple_ctx = [int(config["eos_token_id"])] * (ngram - 1)
+            hc_dim = config["hc_count"] * config["hidden_size"]
+            state_len = (config["ple_conv_kernel_size"] - 1) * ngram
+            self.ple_conv = np.zeros((state_len, hc_dim), dtype=np.float32)
 
 
 def attend(cache, layer, q, k, v, positions):
@@ -197,7 +220,7 @@ def gated_attention(model, prefix, h, positions, cache, layer):
     return product(model, attended, prefix + "attn_out")
 
 
-def delta_net(model, prefix, h, cache, layer):
+def delta_net(model, prefix, h, cache, layer, sigmoid_gate=False):
     """The Gated DeltaNet of an arch 1 layer, one position after the other.
 
     Each value head j keeps a state S of [k dim, v dim], and reads key head j // (v heads / k heads).
@@ -236,8 +259,195 @@ def delta_net(model, prefix, h, cache, layer):
             stages = dict(conv_out=conv_out[t], q=q[t], k=k[t], beta=beta[t], g=g[t], state=state, o=out[t])
             dump(model, cache.length + t, stages)
     cache.state[layer] = state
-    normed = rms_norm(out, model.weight(prefix + "linear_norm"), c["rms_norm_eps"]) * silu(z)
+    gate = sigmoid(z) if sigmoid_gate else silu(z)
+    normed = rms_norm(out, model.weight(prefix + "linear_norm"), c["rms_norm_eps"]) * gate
     return product(model, normed.reshape(count, v_total), prefix + "linear_out")
+
+
+def hc_mix(model, prefix, res_hc, has_inject=True):
+    """Qwen4 hyper-connection pre-block mix (and final mixer when has_inject=False)."""
+    c = model.config
+    hc, hidden, eps = c["hc_count"], c["hidden_size"], c["rms_norm_eps"]
+    xn = grouped_rms_norm(res_hc, model.weight(prefix + "hc_norm"), hidden, eps)
+    lo = silu(product(model, xn, prefix + "hc_down") / np.float32(hc))
+    gate = sigmoid(product(model, lo, prefix + "hc_up"))
+    mixed = (gate * xn).reshape(len(res_hc), hc, hidden).mean(axis=1)
+    if not has_inject:
+        return mixed
+    inject = np.float32(2.0) * sigmoid(product(model, xn, prefix + "hc_inject") / np.float32(hc))
+    return mixed, inject
+
+
+def ple_layer(model, prefix, res_hc, tokens, cache):
+    """Qwen4 PLE (Engram n-gram + signed-sqrt gate + dilated causal depthwise conv1d)."""
+    c = model.config
+    hidden, hc, eps = c["hidden_size"], c["hc_count"], c["rms_norm_eps"]
+    ngram = c["ple_ngram_size"]
+    heads_per = c["ple_heads_per_ngram"]
+    ple_heads = (ngram - 1) * heads_per
+    ple_embed = c["ple_embed_dim"]
+    ple_hd = ple_embed // ple_heads
+    eos = int(c["eos_token_id"])
+    multipliers = model.tensors[prefix + "ple.multipliers"][1]
+    head_offsets = model.tensors[prefix + "ple.head_offsets"][1]
+    head_vocabs = model.tensors[prefix + "ple.head_vocab_sizes"][1]
+    ngram_dtype, ngram_arr = model.tensors[prefix + "ple.ngram"]
+    ngram_scale = np.float32(model.tensors[prefix + "ple.ngram.scale"][1][0])
+
+    # Gather n-gram embeddings token by token, matching _shift_right_ignore_eos.
+    emb = np.empty((len(tokens), ple_embed), dtype=np.float32)
+    for t_idx, tok in enumerate(tokens):
+        ctx = [int(tok)]
+        hit_eos = False
+        for j in range(1, ngram):
+            prev_tok = cache.ple_ctx[j - 1]
+            if hit_eos or prev_tok == eos:
+                ctx.append(eos)
+                hit_eos = True
+            else:
+                ctx.append(prev_tok)
+        cache.ple_ctx = [int(tok)] + cache.ple_ctx[:-1]
+        for n in range(2, ngram + 1):
+            mixed = ctx[0] * int(multipliers[0])
+            for j in range(1, n):
+                mixed ^= ctx[j] * int(multipliers[j])
+            for g in range(heads_per):
+                h = (n - 2) * heads_per + g
+                row = (mixed % int(head_vocabs[h])) + int(head_offsets[h])
+                if ngram_dtype == "f8e4m3":
+                    vec = qwen_weights.E4M3[ngram_arr[row]] * ngram_scale
+                else:
+                    vec = qwen_weights.bf16_to_f32(ngram_arr[row]) * ngram_scale
+                emb[t_idx, h * ple_hd : (h + 1) * ple_hd] = vec
+
+    key = grouped_rms_norm(product(model, emb, prefix + "ple.key_proj"), model.weight(prefix + "ple.norm_key"), hidden, eps)
+    val = product(model, emb, prefix + "ple.value_proj")
+    query = grouped_rms_norm(res_hc, model.weight(prefix + "ple.norm_query"), hidden, eps)
+    key_h = key.reshape(len(tokens), hc, hidden)
+    query_h = query.reshape(len(tokens), hc, hidden)
+    dot = (key_h * query_h).sum(axis=-1, keepdims=True) / np.float32(np.sqrt(hidden))
+    signed_sqrt = np.sign(dot) * np.sqrt(np.maximum(np.abs(dot), np.float32(1e-6)))
+    gated = (sigmoid(signed_sqrt) * val[:, None, :]).reshape(len(tokens), hc * hidden)
+    conv_in = grouped_rms_norm(gated, model.weight(prefix + "ple.norm_conv"), hidden, eps)
+
+    # Dilated causal depthwise conv1d (kernel=K, dilation=ngram_size, state_len=(K-1)*D).
+    conv_w = model.weight(prefix + "ple.conv")  # [hc_dim, K]
+    K = c["ple_conv_kernel_size"]
+    D = ngram
+    state = cache.ple_conv  # [state_len, hc_dim]
+    conv_out = np.empty_like(conv_in)
+    for t_idx in range(len(tokens)):
+        acc = conv_w[:, K - 1] * conv_in[t_idx]
+        for j in range(K - 1):
+            acc = acc + conv_w[:, j] * state[j * D]
+        state = np.concatenate([state[1:], conv_in[t_idx : t_idx + 1]], axis=0)
+        conv_out[t_idx] = silu(acc)
+    cache.ple_conv = state
+    return res_hc + gated + conv_out
+
+
+def qsa_gated_attention(model, prefix, h, positions, cache, layer):
+    """Qwen4 full attention with QSA 4-token block compression indexer + sigmoid output gate."""
+    c = model.config
+    hd, qh, kvh, eps = c["head_dim"], c["num_q_heads"], c["num_kv_heads"], c["rms_norm_eps"]
+    idx_q, idx_kv, idx_d = c["indexer_n_heads"], c["indexer_kv_heads"], c["indexer_head_dim"]
+    cr, budget = c["indexer_compress_ratio"], c["indexer_budget"]
+    group_budget = budget // cr
+    count = len(h)
+
+    qkv = product(model, h, prefix + "qkv")
+    q = qkv[:, : qh * hd].reshape(count, qh, hd)
+    k = qkv[:, qh * hd : (qh + kvh) * hd].reshape(count, kvh, hd)
+    v = qkv[:, (qh + kvh) * hd : (qh + 2 * kvh) * hd].reshape(count, kvh, hd)
+    gate = qkv[:, (qh + 2 * kvh) * hd :]
+    q = partial_rope(rms_norm(q, model.weight(prefix + "q_norm"), eps), positions, c["rope_theta"], c["rotary_dim"])
+    k = partial_rope(rms_norm(k, model.weight(prefix + "k_norm"), eps), positions, c["rope_theta"], c["rotary_dim"])
+
+    k_f16 = k.astype(np.float16).astype(np.float32)
+    v_f16 = v.astype(np.float16).astype(np.float32)
+    if cache.keys[layer] is None:
+        cache.keys[layer], cache.values[layer] = k_f16, v_f16
+    else:
+        cache.keys[layer] = np.concatenate([cache.keys[layer], k_f16])
+        cache.values[layer] = np.concatenate([cache.values[layer], v_f16])
+    keys, values = cache.keys[layer], cache.values[layer]
+
+    # QSA indexer: project index_qk, pool every `cr` raw keys, norm + partial RoPE at block start.
+    iqk = product(model, h, prefix + "idx_qk")
+    iq = iqk[:, : idx_q * idx_d].reshape(count, idx_q, idx_d)
+    ik_raw = iqk[:, idx_q * idx_d :].reshape(count, idx_d)
+    iq = partial_rope(rms_norm(iq, model.weight(prefix + "idx_q_norm"), eps), positions, c["rope_theta"], c["rotary_dim"])
+    ik_norm_w = model.weight(prefix + "idx_k_norm")
+
+    group = qh // kvh
+    keys_rep = np.repeat(keys, group, axis=1)
+    vals_rep = np.repeat(values, group, axis=1)
+    attended = np.empty((count, qh * hd), dtype=np.float32)
+
+    for t in range(count):
+        pos = int(positions[t])
+        slot = cache.idx_tail_len[layer]
+        cache.idx_tail[layer][slot] = ik_raw[t]
+        slot += 1
+        if slot == cr:
+            mean_k = cache.idx_tail[layer].mean(axis=0, keepdims=True)  # [1, idx_d]
+            norm_k = rms_norm(mean_k, ik_norm_w, eps).reshape(1, 1, idx_d)
+            start_pos = np.array([pos - cr + 1], dtype=np.int64)
+            rot_k = partial_rope(norm_k, start_pos, c["rope_theta"], c["rotary_dim"]).reshape(1, idx_d)
+            if cache.idx_pooled_k[layer] is None:
+                cache.idx_pooled_k[layer] = rot_k
+            else:
+                cache.idx_pooled_k[layer] = np.concatenate([cache.idx_pooled_k[layer], rot_k], axis=0)
+            slot = 0
+        cache.idx_tail_len[layer] = slot
+
+        complete_groups = (pos + 1) // cr
+        if complete_groups <= group_budget:
+            sel = np.arange(pos + 1, dtype=np.int64)
+        else:
+            pooled = cache.idx_pooled_k[layer][:complete_groups]  # [G, idx_d]
+            # [idx_q, G] -> relu -> sum over heads / sqrt(idx_d)
+            g_scores = np.maximum(np.float32(0.0), iq[t] @ pooled.T).sum(axis=0) / np.float32(np.sqrt(idx_d))
+            top_g = np.argsort(-g_scores, kind="stable")[:group_budget]
+            sel_blocks = (top_g[:, None] * cr + np.arange(cr)[None, :]).reshape(-1)
+            tail_start = complete_groups * cr
+            if tail_start <= pos:
+                sel = np.concatenate([sel_blocks, np.arange(tail_start, pos + 1, dtype=np.int64)])
+            else:
+                sel = sel_blocks
+        # Attention over selected KV indices.
+        sc = np.einsum("gd,sgd->gs", q[t], keys_rep[sel]) / np.float32(np.sqrt(hd))
+        sc = np.exp(sc - sc.max(axis=-1, keepdims=True))
+        sc = sc / sc.sum(axis=-1, keepdims=True)
+        attended[t] = np.einsum("gs,sgd->gd", sc, vals_rep[sel]).reshape(qh * hd)
+
+    return product(model, attended * sigmoid(gate), prefix + "attn_out")
+
+
+def forward_qwen4(model, tokens, cache):
+    """`forward` for an arch 2 (Qwen4 MoE) model."""
+    c = model.config
+    hc, hidden = c["hc_count"], c["hidden_size"]
+    count = len(tokens)
+    positions = np.arange(cache.length, cache.length + count)
+    x = np.stack([qwen_weights.widen(model.tensors, "embed", (t, t + 1))[0] for t in tokens])
+    res_hc = np.tile(x, (1, hc))
+    for layer in range(c["num_layers"]):
+        p = f"layers.{layer}."
+        if c.get("ple_layer_idx", -1) == layer:
+            res_hc = ple_layer(model, p, res_hc, tokens, cache)
+        h, inject = hc_mix(model, p + "attn_", res_hc, has_inject=True)
+        if qwen_weights.has_full_attention(c, layer):
+            out = qsa_gated_attention(model, p, h, positions, cache, layer)
+        else:
+            out = delta_net(model, p, h, cache, layer, sigmoid_gate=True)
+        res_hc = res_hc + (out[:, None, :] * inject[:, :, None]).reshape(count, hc * hidden)
+        h, inject = hc_mix(model, p + "mlp_", res_hc, has_inject=True)
+        out = mixture_of_experts(model, p, h)
+        res_hc = res_hc + (out[:, None, :] * inject[:, :, None]).reshape(count, hc * hidden)
+    cache.length += count
+    x = hc_mix(model, "final_", res_hc, has_inject=False)
+    return product(model, x, "embed" if c["tied_embeddings"] else "lm_head").astype(np.float32)
 
 
 def dump(model, position, stages):
@@ -273,6 +483,8 @@ def forward_qwen3_5(model, tokens, cache):
 def forward(model, tokens, cache):
     """Run `tokens` after the `cache.length` tokens already in the cache. Return their logits."""
     c = model.config
+    if c.get("arch", 0) == qwen_weights.ARCHS["qwen4"]:
+        return forward_qwen4(model, tokens, cache)
     if c.get("arch", 0):
         return forward_qwen3_5(model, tokens, cache)
     hd, qh, kvh = c["head_dim"], c["num_q_heads"], c["num_kv_heads"]

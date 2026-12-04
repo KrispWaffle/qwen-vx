@@ -120,9 +120,126 @@ def experts_mlp(config, hf, source, target, tensors):
     tensors[target + "shared_down"] = hf[shared + "down_proj.weight"]
 
 
+def qwen4_hyper_connection(hf, source, target, tensors, has_inject=True):
+    """Adds one Qwen4 hyper-connection (hc_norm, down, up, and optional inject)."""
+    tensors[target + "hc_norm"] = one_plus(hf[source + "hc_norm.weight"])
+    tensors[target + "hc_down"] = hf[source + "input_mix_weight_down.weight"]
+    tensors[target + "hc_up"] = hf[source + "input_mix_weight_up.weight"]
+    if has_inject:
+        tensors[target + "hc_inject"] = hf[source + "block_inject_weight.weight"]
+
+
+def qwen4_experts_mlp(config, hf, source, target, tensors):
+    """Adds the router, routed experts (stacked BF16 or per-expert FP8), and shared expert of a Qwen4 layer."""
+    hidden, experts, moe_inter = config["hidden_size"], config["num_experts"], config["moe_intermediate_size"]
+    mlp = source + "mlp."
+    tensors[target + "router"] = joined([hf[mlp + "gate.weight"], hf[mlp + "shared_expert_gate.weight"]])
+    if mlp + "experts.0.gate_proj.weight" in hf:
+        dtype = hf[mlp + "experts.0.gate_proj.weight"][0]
+        gu_names = [f"{mlp}experts.{e}.{p}_proj.weight" for e in range(experts) for p in ("gate", "up")]
+        tensors[target + "experts_gate_up"] = qwen_weights.StreamedTensor(
+            dtype, (experts * 2 * moe_inter, hidden),
+            lambda names=gu_names: (hf[n][1] for n in names),
+        )
+        dn_names = [f"{mlp}experts.{e}.down_proj.weight" for e in range(experts)]
+        tensors[target + "experts_down"] = qwen_weights.StreamedTensor(
+            dtype, (experts * hidden, moe_inter),
+            lambda names=dn_names: (hf[n][1] for n in names),
+        )
+        if mlp + "experts.0.gate_proj.weight_scale_inv" in hf:
+            gu_scales = [f"{mlp}experts.{e}.{p}_proj.weight_scale_inv" for e in range(experts) for p in ("gate", "up")]
+            tensors[target + "experts_gate_up.scale"] = lambda names=gu_scales: (
+                "f32", np.concatenate([qwen_weights.as_f32(hf[n]) for n in names]),
+            )
+            dn_scales = [f"{mlp}experts.{e}.down_proj.weight_scale_inv" for e in range(experts)]
+            tensors[target + "experts_down.scale"] = lambda names=dn_scales: (
+                "f32", np.concatenate([qwen_weights.as_f32(hf[n]) for n in names]),
+            )
+    else:
+        dtype, gate_up = hf[mlp + "experts.gate_up_proj"]
+        tensors[target + "experts_gate_up"] = (dtype, gate_up.reshape(experts * 2 * moe_inter, hidden))
+        dtype, down = hf[mlp + "experts.down_proj"]
+        tensors[target + "experts_down"] = (dtype, down.reshape(experts * hidden, moe_inter))
+    shared = mlp + "shared_expert."
+    parts = [hf[shared + p + "_proj.weight"] for p in ("gate", "up")]
+    tensors[target + "shared_gate_up"] = lambda parts=parts: joined(parts)
+    tensors[target + "shared_down"] = hf[shared + "down_proj.weight"]
+
+
+def convert_qwen4(config, hf):
+    """The tensors of the weight file of an arch 2 (Qwen4 MoE) model, from a Hugging Face folder."""
+    src = "model.language_model."
+    tensors = {"embed": hf[src + "embed_tokens.weight"]}
+    if not config["tied_embeddings"]:
+        tensors["lm_head"] = hf["lm_head.weight"]
+    qwen4_hyper_connection(hf, src + "hyper_connection_mixer.", "final_", tensors, has_inject=False)
+    for layer in range(config["num_layers"]):
+        source = f"{src}layers.{layer}."
+        target = f"layers.{layer}."
+        if config.get("ple_layer_idx", -1) == layer:
+            ple_src = source + "ple."
+            emb_src = ple_src + "ple_embedding."
+            tensors[target + "ple.multipliers"] = hf[emb_src + "layer_multipliers"]
+            tensors[target + "ple.head_offsets"] = hf[emb_src + "ngram_heads_offsets"]
+            tensors[target + "ple.head_vocab_sizes"] = hf[emb_src + "ngram_heads_vocab_sizes"]
+            unsharded = emb_src + "ngram_embedding.weight"
+            if unsharded in hf:
+                tensors[target + "ple.ngram"] = hf[unsharded]
+                ple_rows = hf[unsharded][1].shape[0]
+            else:
+                shards = []
+                i = 0
+                while f"{emb_src}ngram_embedding.shard_{i}.weight" in hf:
+                    shards.append(f"{emb_src}ngram_embedding.shard_{i}.weight")
+                    i += 1
+                assert shards, f"missing {unsharded} or sharded ngram_embedding weights"
+                dtype = hf[shards[0]][0]
+                ple_rows = sum(hf[n][1].shape[0] for n in shards)
+                ple_hd = hf[shards[0]][1].shape[1]
+                tensors[target + "ple.ngram"] = qwen_weights.StreamedTensor(
+                    dtype, (ple_rows, ple_hd),
+                    lambda names=shards: (hf[n][1] for n in names),
+                )
+            config = dict(config, ple_vocab_size=ple_rows)
+            scale_key = emb_src + "ngram_embedding.weight_scale"
+            if scale_key in hf:
+                tensors[target + "ple.ngram.scale"] = ("f32", qwen_weights.as_f32(hf[scale_key]).reshape(1))
+            else:
+                tensors[target + "ple.ngram.scale"] = ("f32", np.array([1.0], dtype=np.float32))
+            tensors[target + "ple.key_proj"] = hf[ple_src + "key_proj.weight"]
+            tensors[target + "ple.value_proj"] = hf[ple_src + "value_proj.weight"]
+            tensors[target + "ple.norm_key"] = one_plus(hf[ple_src + "norm_key.weight"])
+            tensors[target + "ple.norm_query"] = one_plus(hf[ple_src + "norm_query.weight"])
+            tensors[target + "ple.norm_conv"] = one_plus(hf[ple_src + "norm_conv.weight"])
+            dtype, conv = hf[ple_src + "conv1d.weight"]
+            tensors[target + "ple.conv"] = f32((dtype, conv.reshape(conv.shape[0], conv.shape[2])))
+        qwen4_hyper_connection(hf, source + "attn_hyper_connection.", target + "attn_", tensors, has_inject=True)
+        if qwen_weights.has_full_attention(config, layer):
+            full_attention(config, hf, source, target, tensors)
+            idx = source + "self_attn.indexer."
+            tensors[target + "idx_qk"] = hf[idx + "index_qk_proj.weight"]
+            tensors[target + "idx_q_norm"] = one_plus(hf[idx + "q_layernorm.weight"])
+            tensors[target + "idx_k_norm"] = one_plus(hf[idx + "k_layernorm.weight"])
+        else:
+            linear = source + "linear_attn."
+            parts = [hf[linear + f"in_proj_{p}.weight"] for p in ("qkv", "z", "b", "a")]
+            tensors[target + "linear_in"] = lambda parts=parts: joined(parts)
+            dtype, conv = hf[linear + "conv1d.weight"]
+            tensors[target + "conv"] = f32((dtype, conv.reshape(conv.shape[0], conv.shape[2])))
+            tensors[target + "neg_A"] = ("f32", -np.exp(qwen_weights.as_f32(hf[linear + "A_log"])))
+            tensors[target + "dt_bias"] = f32(hf[linear + "dt_bias"])
+            tensors[target + "linear_norm"] = f32(hf[linear + "norm.weight"])
+            tensors[target + "linear_out"] = hf[linear + "out_proj.weight"]
+        qwen4_hyper_connection(hf, source + "mlp_hyper_connection.", target + "mlp_", tensors, has_inject=True)
+        qwen4_experts_mlp(config, hf, source, target, tensors)
+    return config, tensors
+
+
 def convert_tensors(config, hf):
     """The tensors of the weight file, from a dict of the tensors of a Hugging Face model. The
     matrices of the experts are functions, so that the file joins them when it writes them."""
+    if config.get("arch", 0) == qwen_weights.ARCHS["qwen4"]:
+        return convert_qwen4(config, hf)
     if config.get("arch", 0):
         return convert_qwen3_5(config, hf)
     tensors = {"embed": hf["model.embed_tokens.weight"], "final_norm": hf["model.norm.weight"]}
@@ -160,6 +277,7 @@ def main():
     parser.add_argument("output", help="the weight file to write")
     weight_format = parser.add_mutually_exclusive_group()
     weight_format.add_argument("--fp8", action="store_true", help="store the weight matrices as f8e4m3 codes")
+    weight_format.add_argument("--fp8-moe", action="store_true", help="store only MoE experts and PLE n-grams as f8e4m3, rest bf16")
     weight_format.add_argument("--q4", action="store_true", help="store the weight matrices as Q4_0 codes")
     parser.add_argument("--importance", help="the .npz file of importance.py, which guides the rounding of --q4")
     parser.add_argument("--q6-lm-head", action="store_true", help="with --q4, store lm_head as 6-bit codes, not f8e4m3")
@@ -168,9 +286,10 @@ def main():
     assert not args.q6_lm_head or args.q4, "--q6-lm-head needs --q4"
     importance = None if args.importance is None else dict(np.load(args.importance))
     config, tensors = convert(args.model_dir)
-    if args.fp8 or args.q4:
-        weight_format = "fp8" if args.fp8 else ("q4_0_q6" if args.q6_lm_head else "q4_0")
-        config, tensors = qwen_weights.quantize(config, tensors, weight_format, importance)
+    if args.fp8 or args.fp8_moe or args.q4:
+        weight_format = "fp8" if args.fp8 else ("fp8_moe" if args.fp8_moe else ("q4_0_q6" if args.q6_lm_head else "q4_0"))
+        if config["weight_format"] != qwen_weights.WEIGHT_FORMATS[weight_format]:
+            config, tensors = qwen_weights.quantize(config, tensors, weight_format, importance)
     qwen_weights.write_weight_file(args.output, config, tensors)
     print(f"wrote {args.output}: {len(tensors)} tensors, {config['num_layers']} layers")
 

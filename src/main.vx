@@ -32,6 +32,7 @@ import qwen::weights;
 import qwen::model;
 import qwen::mtp35;
 import qwen::qwen35;
+import qwen::qwen4;
 import qwen::prefill35;
 import qwen::prefill;
 import qwen::session;
@@ -75,13 +76,40 @@ struct Options {
 }
 
 /// The options of `argv`. Asserts that they are complete and that they fit together.
-fn parse_options(argc : i32, argv : *mut *mut i8) -> Options {
+fn parse_options(argc: i32, argv: *mut *mut i8) -> Options {
   assert(argc >= 4, "give: WEIGHTS --tokens 1,2,3 --steps N, or WEIGHTS --tokenizer FILE (--prompt TEXT | --prompt-file FILE) [--chat] [--lines] --steps N");
   let empty : *const i8 = "";
   let mut o = Options {
-    weights: unsafe { argv[1] }, tokens: empty, tokenizer: empty, prompt: empty, prompt_file: empty,
-    steps: empty, has_tokens: false, has_tokenizer: false, has_prompt: false, has_prompt_file: false,
-    has_steps: false, context: empty, has_context: false, requests: empty, has_requests: false, replies: empty, has_replies: false, session: false, chat: false, lines: false, draft: empty, has_draft: false, mtp: empty, has_mtp: false, mtp_vocab: empty, has_mtp_vocab: false, think: false, ignore_eos: false, prompt_runs: empty, has_prompt_runs: false,
+    weights: unsafe { argv[1] },
+    tokens: empty,
+    tokenizer: empty,
+    prompt: empty,
+    prompt_file: empty,
+    steps: empty,
+    has_tokens: false,
+    has_tokenizer: false,
+    has_prompt: false,
+    has_prompt_file: false,
+    has_steps: false,
+    context: empty,
+    has_context: false,
+    requests: empty,
+    has_requests: false,
+    replies: empty,
+    has_replies: false,
+    session: false,
+    chat: false,
+    lines: false,
+    draft: empty,
+    has_draft: false,
+    mtp: empty,
+    has_mtp: false,
+    mtp_vocab: empty,
+    has_mtp_vocab: false,
+    think: false,
+    ignore_eos: false,
+    prompt_runs: empty,
+    has_prompt_runs: false,
   };
   let mut i = 2;
   while i < argc {
@@ -160,7 +188,7 @@ fn parse_options(argc : i32, argv : *mut *mut i8) -> Options {
 
 /// The comma-separated numbers of `text`. Asserts that it has only digits and commas, and no empty
 /// number.
-fn parse_numbers(text : *const i8) -> Vec<i32> {
+fn parse_numbers(text: *const i8) -> Vec<i32> {
   let mut numbers = Vec<i32>::new();
   let mut value : i32 = 0;
   let mut digits = 0;
@@ -200,44 +228,53 @@ struct Slot {
 }
 
 /// The token in `t`. Reading it waits for the GPU to finish the work before it.
-fn read_token(t : &Tensor<i32, [?], Memory::HBM>) -> i32 {
+fn read_token(t: &Tensor<i32, [?], Memory::HBM>) -> i32 {
   let h = transfer(t, Memory::CPU_DRAM);
   return h[0];
 }
 
 /// The logit `token` of `logits`.
-fn read_logit(logits : &Tensor<f32, [?], Memory::HBM>, token : i32) -> f32 {
+fn read_logit(logits: &Tensor<f32, [?], Memory::HBM>, token: i32) -> f32 {
   let h = transfer(logits, Memory::CPU_DRAM);
   return h[token];
 }
 
 /// Whether the C string `a` is `b`.
-fn same(a : *const i8, b : *const i8) -> bool {
+fn same(a: *const i8, b: *const i8) -> bool {
   return unsafe { strcmp(a, b) } == 0;
 }
 
 /// The bytes of `a` and then those of `b`, in new memory.
-fn join_text(a : &Text, b : &Text) -> Text {
+fn join_text(a: &Text, b: &Text) -> Text {
   let length = a.length + b.length;
   let bytes : *mut i8 = unsafe { malloc((length + 1) as usize) };
   copy_bytes(bytes, a.bytes, a.length);
   copy_bytes(offset_mut(bytes, a.length), b.bytes, b.length);
-  return Text {
-    bytes: bytes, length: length
-  };
+  return Text { bytes: bytes, length: length };
 }
 
 /// The token ids of the prompt: the numbers of --tokens, or the tokens of the text.
-fn prompt_ids(o : &Options, t : &Tokenizer) -> Vec<i32> {
+fn prompt_ids(o: &Options, t: &Tokenizer) -> Vec<i32> {
   if o.has_tokens {
     return parse_numbers(o.tokens);
   }
-  let text = if o.has_prompt {
-    c_text(o.prompt)
-  } else {
-    read_text_file(o.prompt_file)
-  };
-  let full = if o.chat && weight_file_arch(o.weights) == 1 {
+  let text = if o.has_prompt { c_text(o.prompt) } else { read_text_file(o.prompt_file) };
+  let arch = if o.chat { weight_file_arch(o.weights) } else { 0 };
+  let full = if o.chat && arch == 2 {
+    // Qwen4 chat protocol (encoding_qwen4.py): system reasoning effort + tight <think> block.
+    let sys = if o.think {
+      c_text("<|im_start|>system
+Reasoning effort is set to high.<|im_end|>
+")
+    } else {
+      c_text("<|im_start|>system
+Reasoning effort is set to off.<|im_end|>
+")
+    };
+    let reply = if o.think { c_text("<think>") } else { c_text("<think></think>") };
+    let with_sys = join_text(&sys, &chat_text(&text));
+    join_text(&with_sys, &reply)
+  } else if o.chat && arch == 1 {
     // The chat template of Qwen3.5 and Qwen3.6 opens the reply with a <think> block.
     let reply = if o.think {
       c_text("<think>
@@ -263,7 +300,7 @@ fn prompt_ids(o : &Options, t : &Tokenizer) -> Vec<i32> {
 /// Shows token number `step`, as the loop of `main` does: its text, or a line with its logit.
 /// Gives false at the end of the text, where the loop stops. With `eos` -1 (--ignore-eos), the text
 /// has no end.
-fn show(t : &Tokenizer, eos : i32, text_mode : bool, step : i32, token : i32, logit : f32) -> bool {
+fn show(t: &Tokenizer, eos: i32, text_mode: bool, step: i32, token: i32, logit: f32) -> bool {
   if text_mode {
     if ends_text(t, eos, token) {
       return false;
@@ -276,12 +313,12 @@ fn show(t : &Tokenizer, eos : i32, text_mode : bool, step : i32, token : i32, lo
 }
 
 /// True when `token` ends the text: a special token or `eos`. Nothing ends it when `eos` is -1.
-fn ends_text(t : &Tokenizer, eos : i32, token : i32) -> bool {
+fn ends_text(t: &Tokenizer, eos: i32, token: i32) -> bool {
   return eos >= 0 && (is_special(t, token) || token == eos);
 }
 
 /// The logit `token` of position j of a round.
-fn round_logit(logits : &Tensor<f32, [?, ?], Memory::HBM>, j : i32, token : i32) -> f32 {
+fn round_logit(logits: &Tensor<f32, [?, ?], Memory::HBM>, j: i32, token: i32) -> f32 {
   let h = transfer(logits, Memory::CPU_DRAM);
   return h[j][token];
 }
@@ -292,7 +329,18 @@ fn round_logit(logits : &Tensor<f32, [?, ?], Memory::HBM>, j : i32, token : i32)
 /// row that accepted nothing, until a longer match than theirs appears. A draft has up to `max`
 /// tokens. `first` is the first generated token, from the logits in `s.logits`. Shows the same
 /// `steps` tokens as the loop of `main`, and gives the number of tokens after the first.
-fn generate_with_drafts(w : &Weights, s : &mut State, t : &Tokenizer, eos : i32, text_mode : bool, prompt : &Vec<i32>, first : i32, steps : i32, max : i32, start : &mut Instant) -> i32 {
+fn generate_with_drafts(
+  w: &Weights,
+  s: &mut State,
+  t: &Tokenizer,
+  eos: i32,
+  text_mode: bool,
+  prompt: &Vec<i32>,
+  first: i32,
+  steps: i32,
+  max: i32,
+  start: &mut Instant
+) -> i32 {
   assert(can_round(w), "--draft needs a model of Q4_0 experts with QK norms, head_dim 128 and a 6-bit lm_head");
   assert(max >= 1 && max < ROUND_MAX, "--draft must be 1 to ROUND_MAX - 1");
   assert(steps >= ROUND_MAX, "--draft needs --steps of at least ROUND_MAX");
@@ -421,7 +469,18 @@ fn generate_with_drafts(w : &Weights, s : &mut State, t : &Tokenizer, eos : i32,
 /// `commit_round35` writes the DeltaNet states of the tokens that the round keeps. The first step
 /// is a plain step that compiles the kernels of a token, so the clock starts after it and the
 /// count of tokens leaves it out.
-fn generate_with_drafts35(w : &Qwen35Weights, s : &mut Qwen35State, t : &Tokenizer, eos : i32, text_mode : bool, prompt : &Vec<i32>, first : i32, steps : i32, max : i32, start : &mut Instant) -> i32 {
+fn generate_with_drafts35(
+  w: &Qwen35Weights,
+  s: &mut Qwen35State,
+  t: &Tokenizer,
+  eos: i32,
+  text_mode: bool,
+  prompt: &Vec<i32>,
+  first: i32,
+  steps: i32,
+  max: i32,
+  start: &mut Instant
+) -> i32 {
   assert(can_round35(w), "--draft needs a model of Q4_0 layers and experts and a 6-bit lm_head");
   assert(max >= 1 && max < ROUND_MAX, "--draft must be 1 to ROUND_MAX - 1");
   assert(steps >= ROUND_MAX, "--draft needs --steps of at least ROUND_MAX");
@@ -562,7 +621,7 @@ const MTP_CONTEXT_MATCH : i32 = MATCH_MAX;
 const MTP_VOCAB : i32 = 65536;
 
 /// Puts `token` into a tensor of one value in GPU memory.
-fn upload_token(token : i32) -> Tensor<i32, [?], Memory::HBM> {
+fn upload_token(token: i32) -> Tensor<i32, [?], Memory::HBM> {
   let mut h = Tensor<i32>([1]);
   h[0] = token;
   return transfer(h, Memory::HBM);
@@ -583,7 +642,24 @@ fn upload_token(token : i32) -> Tensor<i32, [?], Memory::HBM> {
 /// running mean of the share of drafts that the rounds keep, of each draft up to the first miss.
 /// With the cost of a round at 4 positions about 1.7 times that at 2, `max` drafts pay from a
 /// share of about MTP_LONG_SHARE.
-fn generate_with_mtp35(w : &Qwen35Weights, s : &mut Qwen35State, m : &mut Mtp35State, t : &Tokenizer, eos : i32, text_mode : bool, prompt : &Vec<i32>, first : i32, steps : i32, max : i32, long : i32, long_share : f64, ctx_max : i32, ctx_match : i32, vocab : i32, start : &mut Instant) -> i32 {
+fn generate_with_mtp35(
+  w: &Qwen35Weights,
+  s: &mut Qwen35State,
+  m: &mut Mtp35State,
+  t: &Tokenizer,
+  eos: i32,
+  text_mode: bool,
+  prompt: &Vec<i32>,
+  first: i32,
+  steps: i32,
+  max: i32,
+  long: i32,
+  long_share: f64,
+  ctx_max: i32,
+  ctx_match: i32,
+  vocab: i32,
+  start: &mut Instant
+) -> i32 {
   assert(can_round35(w), "--mtp needs a model of Q4_0 layers and experts and a 6-bit lm_head");
   assert(w.mtp.len() == 1, "--mtp needs a weight file with the MTP layer");
   assert(max >= 1 && max < ROUND_MAX, "--mtp must be 1 to ROUND_MAX - 1");
@@ -667,11 +743,7 @@ fn generate_with_mtp35(w : &Qwen35Weights, s : &mut Qwen35State, m : &mut Mtp35S
       }
     }
     let from_context = ctx.len() > 0;
-    let k = if from_context {
-      ctx.len()
-    } else {
-      i32::min(want, room - 1)
-    };
+    let k = if from_context { ctx.len() } else { i32::min(want, room - 1) };
     if k == 0 {
       // The last token: a plain step.
       let input = upload_token(token);
@@ -766,23 +838,30 @@ fn generate_with_mtp35(w : &Qwen35Weights, s : &mut Qwen35State, m : &mut Mtp35S
 /// `main` for a Qwen3.5 or Qwen3.6 model (weight file v2, arch 1). The prompt runs in chunks
 /// (src/prefill35.vx). With --draft, the tokens come from `generate_with_drafts35`. Prints the
 /// same lines as `main`.
-fn run_qwen35(path : *const i8, t : &Tokenizer, text_mode : bool, chat : bool, ignore_eos : bool, prompt : &Vec<i32>, steps : i32, draft : i32, draft_match : i32, mtp : i32, mtp_long : i32, mtp_share : f64, mtp_vocab : i32, runs : i32) -> i32 {
+fn run_qwen35(
+  path: *const i8,
+  t: &Tokenizer,
+  text_mode: bool,
+  chat: bool,
+  ignore_eos: bool,
+  prompt: &Vec<i32>,
+  steps: i32,
+  draft: i32,
+  draft_match: i32,
+  mtp: i32,
+  mtp_long: i32,
+  mtp_share: f64,
+  mtp_vocab: i32,
+  runs: i32
+) -> i32 {
   let w = load_qwen35_weights(path);
-  let eos = if ignore_eos {
-    -1
-  } else {
-    w.config.eos_token_id
-  };
+  let eos = if ignore_eos { -1 } else { w.config.eos_token_id };
   let count = prompt.len();
   let mut s = new_qwen35_state(&w.config, count + steps);
   for i in 0..count {
     assert(prompt[i] < w.config.vocab_size, "a token of the prompt is not in the vocabulary");
   }
-  let ahead = if text_mode {
-    AHEAD
-  } else {
-    1
-  };
+  let ahead = if text_mode { AHEAD } else { 1 };
   let mut slots = Vec<Slot>::new();
   for i in 0..ahead + 1 {
     slots.push(Slot {
@@ -863,11 +942,7 @@ fn run_qwen35(path : *const i8, t : &Tokenizer, text_mode : bool, chat : bool, i
     decoded = generate_with_drafts35(&w, &mut s, t, eos, text_mode, prompt, tokens[0], steps, draft, &mut start);
   }
   if mtp > 0 {
-    let vocab = if mtp_vocab > 0 {
-      mtp_vocab
-    } else {
-      i32::min(MTP_VOCAB, w.config.vocab_size)
-    };
+    let vocab = if mtp_vocab > 0 { mtp_vocab } else { i32::min(MTP_VOCAB, w.config.vocab_size) };
     decoded = generate_with_mtp35(&w, &mut s, &mut m, t, eos, text_mode, prompt, tokens[0], steps, mtp, mtp_long, mtp_share, draft, draft_match, vocab, &mut start);
   }
   for step in 0..steps {
@@ -918,17 +993,90 @@ fn run_qwen35(path : *const i8, t : &Tokenizer, text_mode : bool, chat : bool, i
   return 0;
 }
 
-fn main(argc : i32, argv : *mut *mut i8) -> i32 {
+/// `main` for a Qwen4 MoE model (weight file v3, arch 2).
+fn run_qwen4(
+  path: *const i8,
+  t: &Tokenizer,
+  text_mode: bool,
+  chat: bool,
+  ignore_eos: bool,
+  prompt: &Vec<i32>,
+  steps: i32
+) -> i32 {
+  let w = load_qwen4_weights(path);
+  let eos = if ignore_eos { -1 } else { w.config.eos_token_id };
+  let count = prompt.len();
+  let mut s = new_qwen4_state(&w.config, count + steps);
+  for i in 0..count {
+    assert(prompt[i] >= 0 && prompt[i] < w.config.vocab_size, "a token of the prompt is not in the vocabulary");
+  }
+  let mut next_slot = transfer(Tensor<i32>([1]), Memory::HBM);
+  if text_mode {
+    if !chat {
+      for i in 0..count {
+        write_token(t, prompt[i]);
+      }
+    }
+  } else {
+    print!("prompt=");
+    for i in 0..count {
+      if i > 0 {
+        print!(",");
+      }
+      print!("{}", prompt[i]);
+    }
+    println!(";");
+  }
+
+  let prompt_start = Instant::now();
+  for i in 0..count {
+    run_qwen4_token(&w, &mut s, prompt[i], i);
+  }
+  predict_qwen4(&w, &mut s, &mut next_slot);
+  let mut token = read_token(&next_slot);
+  let prompt_ms = f64::from(prompt_start.elapsed().as_secs_f32()) * 1000.0;
+
+  let mut start = Instant::now();
+  let mut decoded = 0;
+  for step in 0..steps {
+    if text_mode {
+      if ends_text(t, eos, token) {
+        break;
+      }
+      write_token(t, token);
+    } else {
+      println!("step={} token={} logit={};", step, token, read_logit(&s.logits, token));
+    }
+    if step == 1 {
+      start = Instant::now();
+    }
+    if step + 1 < steps {
+      run_qwen4_token(&w, &mut s, token, count + step);
+      predict_qwen4(&w, &mut s, &mut next_slot);
+      token = read_token(&next_slot);
+      if step > 0 {
+        decoded = decoded + 1;
+      }
+    }
+  }
+  if text_mode {
+    println!("");
+  }
+  if decoded > 0 {
+    let ms = f64::from(start.elapsed().as_secs_f32()) * 1000.0 / f64::from(decoded);
+    println!("time ms_per_token={};", ms);
+  }
+  println!("time prompt_ms_per_token={};", prompt_ms / f64::from(count));
+  return 0;
+}
+
+fn main(argc: i32, argv: *mut *mut i8) -> i32 {
   let o = parse_options(argc, argv);
   if o.session {
     let context = parse_numbers(o.context);
     return run_session(o.weights, o.tokenizer, o.requests, o.replies, context[0]);
   }
-  let t = if o.has_tokenizer {
-    load_tokenizer(o.tokenizer)
-  } else {
-    no_tokenizer()
-  };
+  let t = if o.has_tokenizer { load_tokenizer(o.tokenizer) } else { no_tokenizer() };
   // Text mode prints text. Otherwise the program prints the lines of `reference.py`.
   let text_mode = o.has_tokenizer && !o.lines;
   let prompt = prompt_ids(&o, &t);
@@ -937,7 +1085,11 @@ fn main(argc : i32, argv : *mut *mut i8) -> i32 {
   let count = prompt.len();
   assert(steps > 0, "--steps must be at least 1");
 
-  if weight_file_arch(o.weights) == 1 {
+  let arch = weight_file_arch(o.weights);
+  if arch == ARCH_QWEN4 {
+    return run_qwen4(o.weights, &t, text_mode, o.chat, o.ignore_eos, &prompt, steps);
+  }
+  if arch == 1 {
     let mut draft = 0;
     let mut draft_match = MTP_CONTEXT_MATCH;
     if o.has_draft {
@@ -947,11 +1099,7 @@ fn main(argc : i32, argv : *mut *mut i8) -> i32 {
         draft_match = d[1];
       }
     }
-    let runs = if o.has_prompt_runs {
-      parse_numbers(o.prompt_runs)[0]
-    } else {
-      1
-    };
+    let runs = if o.has_prompt_runs { parse_numbers(o.prompt_runs)[0] } else { 1 };
     assert(runs >= 1, "--prompt-runs must be at least 1");
     let mut mtp = 0;
     let mut mtp_long = 0;
@@ -967,31 +1115,19 @@ fn main(argc : i32, argv : *mut *mut i8) -> i32 {
         mtp_share = f64::from(k[2]) / 100.0;
       }
     }
-    let mtp_vocab = if o.has_mtp_vocab {
-      parse_numbers(o.mtp_vocab)[0]
-    } else {
-      0
-    };
+    let mtp_vocab = if o.has_mtp_vocab { parse_numbers(o.mtp_vocab)[0] } else { 0 };
     return run_qwen35(o.weights, &t, text_mode, o.chat, o.ignore_eos, &prompt, steps, draft, draft_match, mtp, mtp_long, mtp_share, mtp_vocab, runs);
   }
   assert(!o.has_prompt_runs, "--prompt-runs needs a Qwen3.5 or Qwen3.6 file");
   let w = load_weights(o.weights);
-  let eos = if o.ignore_eos {
-    -1
-  } else {
-    w.config.eos_token_id
-  };
+  let eos = if o.ignore_eos { -1 } else { w.config.eos_token_id };
   let mut s = new_state(&w.config, count + steps);
   for i in 0..count {
     assert(prompt[i] < w.config.vocab_size, "a token of the prompt is not in the vocabulary");
   }
   // Token i is in slots[i % (ahead + 1)]. Lines mode prints the logit of each token, so it reads
   // each token before it runs the next.
-  let ahead = if text_mode {
-    AHEAD
-  } else {
-    1
-  };
+  let ahead = if text_mode { AHEAD } else { 1 };
   let mut slots = Vec<Slot>::new();
   for i in 0..ahead + 1 {
     slots.push(Slot {

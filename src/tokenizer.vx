@@ -15,8 +15,8 @@ import std::mmap;
 import std::vec;
 
 extern {
-  pkg fn strlen(s : *const i8) -> i64;
-  pkg fn write(fd : i32, buf : *const i8, n : i64) -> i64;
+  pkg fn strlen(s: *const i8) -> i64;
+  pkg fn write(fd: i32, buf: *const i8, n: i64) -> i64;
 }
 
 /// The bytes "VXQTOK01" at the start of the file, read as one little-endian i64.
@@ -66,26 +66,26 @@ struct Tokenizer {
 }
 
 /// Whether `p` is MAP_FAILED, the address -1 that mmap gives when it fails.
-fn tokenizer_map_failed(p : *mut i8) -> bool {
+fn tokenizer_map_failed(p: *mut i8) -> bool {
   let failed : *mut i8 = offset_mut(unsafe { 0 as *mut i8 }, -1);
   return eq(p as *const i8, failed as *const i8);
 }
 
 /// The i64 word at `index` of the header.
-fn header_word(base : *mut i8, index : i64) -> i64 {
+fn header_word(base: *mut i8, index: i64) -> i64 {
   let words : *mut i64 = base;
   return unsafe { words[index] };
 }
 
 /// The table whose offset is in header word `index`, as a pointer into the file.
-fn table(base : *mut i8, size : i64, index : i64) -> *mut i8 {
+fn table(base: *mut i8, size: i64, index: i64) -> *mut i8 {
   let at = header_word(base, index);
   assert(at >= 256 && at <= size && at % 8 == 0, "a table of the tokenizer file is outside the file");
   return offset_mut(base, at);
 }
 
 /// Maps the tokenizer file at `path` into memory.
-pub fn load_tokenizer(path : *const i8) -> Tokenizer {
+pub fn load_tokenizer(path: *const i8) -> Tokenizer {
   let fd : i32 = unsafe { open(path, 0) };
   assert(fd >= 0, "cannot open the tokenizer file");
   let size : i64 = unsafe { lseek(fd, 0, 2) };
@@ -132,12 +132,34 @@ pub fn load_tokenizer(path : *const i8) -> Tokenizer {
 pub fn no_tokenizer() -> Tokenizer {
   let none : *mut i8 = unsafe { 0 as *mut i8 };
   return Tokenizer {
-    base: none, size: 0, n_tokens: 0, n_merges: 0, n_added: 0, n_letters: 0, n_numbers: 0,
-    n_spaces: 0, n_decomposed: 0, n_combining: 0, n_compositions: 0,
-    byte_tokens: none, token_starts: none, token_bytes: none, merge_pairs: none,
-    merge_ranks: none, merge_tokens: none, added_tokens: none, added_special: none,
-    letters: none, numbers: none, spaces: none, decomposed: none, decomposition_starts: none,
-    decompositions: none, combining: none, combining_class: none, composition_pairs: none,
+    base: none,
+    size: 0,
+    n_tokens: 0,
+    n_merges: 0,
+    n_added: 0,
+    n_letters: 0,
+    n_numbers: 0,
+    n_spaces: 0,
+    n_decomposed: 0,
+    n_combining: 0,
+    n_compositions: 0,
+    byte_tokens: none,
+    token_starts: none,
+    token_bytes: none,
+    merge_pairs: none,
+    merge_ranks: none,
+    merge_tokens: none,
+    added_tokens: none,
+    added_special: none,
+    letters: none,
+    numbers: none,
+    spaces: none,
+    decomposed: none,
+    decomposition_starts: none,
+    decompositions: none,
+    combining: none,
+    combining_class: none,
+    composition_pairs: none,
     compositions: none,
   };
 }
@@ -145,7 +167,7 @@ pub fn no_tokenizer() -> Tokenizer {
 // ----------------------------------------------------------- lookups ---
 
 /// Whether `c` is in one of the `count` sorted ranges [first, last] of `ranges`.
-fn in_ranges(ranges : *mut i32, count : i32, c : i32) -> bool {
+fn in_ranges(ranges: *mut i32, count: i32, c: i32) -> bool {
   let mut lo = 0;
   let mut hi = count - 1;
   while lo <= hi {
@@ -164,7 +186,7 @@ fn in_ranges(ranges : *mut i32, count : i32, c : i32) -> bool {
 }
 
 /// The index of `key` in the `count` sorted values of `keys`, or -1.
-fn find_i32(keys : *mut i32, count : i32, key : i32) -> i32 {
+fn find_i32(keys: *mut i32, count: i32, key: i32) -> i32 {
   let mut lo = 0;
   let mut hi = count - 1;
   while lo <= hi {
@@ -182,7 +204,7 @@ fn find_i32(keys : *mut i32, count : i32, key : i32) -> i32 {
 }
 
 /// `find_i32` for keys of i64.
-fn find_i64(keys : *mut i64, count : i32, key : i64) -> i32 {
+fn find_i64(keys: *mut i64, count: i32, key: i64) -> i32 {
   let mut lo = 0;
   let mut hi = count - 1;
   while lo <= hi {
@@ -201,7 +223,7 @@ fn find_i64(keys : *mut i64, count : i32, key : i64) -> i32 {
 
 /// Whether `c` is in the class of letters of the regex: \p{L}, and also \p{M} for Qwen3.5. The
 /// tokenizer file has the class.
-fn is_letter(t : &Tokenizer, c : i32) -> bool {
+fn is_letter(t: &Tokenizer, c: i32) -> bool {
   if c < 128 {
     return (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
   }
@@ -209,7 +231,7 @@ fn is_letter(t : &Tokenizer, c : i32) -> bool {
 }
 
 /// Whether `c` is a number, \p{N}.
-fn is_number(t : &Tokenizer, c : i32) -> bool {
+fn is_number(t: &Tokenizer, c: i32) -> bool {
   if c < 128 {
     return c >= 48 && c <= 57;
   }
@@ -217,7 +239,7 @@ fn is_number(t : &Tokenizer, c : i32) -> bool {
 }
 
 /// Whether `c` is white space, \s.
-fn is_space(t : &Tokenizer, c : i32) -> bool {
+fn is_space(t: &Tokenizer, c: i32) -> bool {
   if c < 128 {
     return c == 32 || (c >= 9 && c <= 13);
   }
@@ -225,18 +247,18 @@ fn is_space(t : &Tokenizer, c : i32) -> bool {
 }
 
 /// Whether `c` is \r or \n.
-fn is_newline(c : i32) -> bool {
+fn is_newline(c: i32) -> bool {
   return c == 10 || c == 13;
 }
 
 /// Whether `c` is none of white space, a letter and a number, as [^\s\p{L}\p{N}]. The letters
 /// are those of `is_letter`.
-fn is_other(t : &Tokenizer, c : i32) -> bool {
+fn is_other(t: &Tokenizer, c: i32) -> bool {
   return !is_space(t, c) && !is_letter(t, c) && !is_number(t, c);
 }
 
 /// The canonical combining class of `c`.
-fn combining_class(t : &Tokenizer, c : i32) -> i32 {
+fn combining_class(t: &Tokenizer, c: i32) -> i32 {
   if c < 768 {
     return 0;
   }
@@ -248,7 +270,7 @@ fn combining_class(t : &Tokenizer, c : i32) -> i32 {
 }
 
 /// The code point that `first` and `second` compose to, or -1.
-fn compose(t : &Tokenizer, first : i32, second : i32) -> i32 {
+fn compose(t: &Tokenizer, first: i32, second: i32) -> i32 {
   if first >= HANGUL_L && first < HANGUL_L + 19 && second >= HANGUL_V && second < HANGUL_V + HANGUL_V_COUNT {
     return HANGUL_S + ((first - HANGUL_L) * HANGUL_V_COUNT + (second - HANGUL_V)) * HANGUL_T_COUNT;
   }
@@ -266,7 +288,7 @@ fn compose(t : &Tokenizer, first : i32, second : i32) -> i32 {
 // --------------------------------------------------------------- NFC ---
 
 /// The code points of the UTF-8 bytes text[start..end]. Asserts that the bytes are UTF-8.
-fn decode_utf8(text : *const i8, start : i64, end : i64) -> Vec<i32> {
+fn decode_utf8(text: *const i8, start: i64, end: i64) -> Vec<i32> {
   let mut out = Vec<i32>::new();
   let mut i = start;
   while i < end {
@@ -302,7 +324,7 @@ fn decode_utf8(text : *const i8, start : i64, end : i64) -> Vec<i32> {
 }
 
 /// Appends the UTF-8 bytes of the code point `c` to `out`.
-fn push_utf8(out : &mut Vec<i32>, c : i32) -> void {
+fn push_utf8(out: &mut Vec<i32>, c: i32) -> void {
   if c < 128 {
     out.push(c);
   } else if c < 2048 {
@@ -322,7 +344,7 @@ fn push_utf8(out : &mut Vec<i32>, c : i32) -> void {
 }
 
 /// Appends the full canonical decomposition of `c` to `out`.
-fn push_decomposition(t : &Tokenizer, out : &mut Vec<i32>, c : i32) -> void {
+fn push_decomposition(t: &Tokenizer, out: &mut Vec<i32>, c: i32) -> void {
   if c >= HANGUL_S && c < HANGUL_S + HANGUL_COUNT {
     let s = c - HANGUL_S;
     out.push(HANGUL_L + s / HANGUL_N_COUNT);
@@ -332,11 +354,7 @@ fn push_decomposition(t : &Tokenizer, out : &mut Vec<i32>, c : i32) -> void {
     }
     return;
   }
-  let i = if c < 192 {
-    -1
-  } else {
-    find_i32(t.decomposed, t.n_decomposed, c)
-  };
+  let i = if c < 192 { -1 } else { find_i32(t.decomposed, t.n_decomposed, c) };
   if i < 0 {
     out.push(c);
     return;
@@ -351,7 +369,7 @@ fn push_decomposition(t : &Tokenizer, out : &mut Vec<i32>, c : i32) -> void {
 
 /// The NFC form of the code points `cps`: their canonical decomposition, the combining marks in
 /// canonical order, and then the canonical composition, as in Unicode Standard Annex 15.
-fn nfc(t : &Tokenizer, cps : &Vec<i32>) -> Vec<i32> {
+fn nfc(t: &Tokenizer, cps: &Vec<i32>) -> Vec<i32> {
   let mut d = Vec<i32>::new();
   for i in 0..cps.len() {
     push_decomposition(t, &mut d, cps.get(i));
@@ -401,7 +419,7 @@ fn nfc(t : &Tokenizer, cps : &Vec<i32>) -> Vec<i32> {
 // ------------------------------------------------------- pre-tokenizer ---
 
 /// The lowercase of an ASCII letter, and of the long s (U+017F), which case-folds to s.
-fn fold(c : i32) -> i32 {
+fn fold(c: i32) -> i32 {
   if c >= 65 && c <= 90 {
     return c + 32;
   }
@@ -423,7 +441,7 @@ fn fold(c : i32) -> i32 {
 /// The regex of Qwen3.5 has [\p{L}\p{M}] where this one has \p{L}, and the tokenizer file then puts
 /// the marks (\p{M}) in the class of letters. A mark as the optional first character of 2 gives
 /// the same piece as a mark among the letters, so the code is the same.
-fn piece_end(t : &Tokenizer, c : &Vec<i32>, i : i32, n : i32) -> i32 {
+fn piece_end(t: &Tokenizer, c: &Vec<i32>, i: i32, n: i32) -> i32 {
   let first = c.get(i);
   // 1. A contraction.
   if first == 39 && i + 1 < n {
@@ -500,13 +518,13 @@ fn piece_end(t : &Tokenizer, c : &Vec<i32>, i : i32, n : i32) -> i32 {
 // --------------------------------------------------------------- BPE ---
 
 /// The index of the merge of the pair `left`, `right` in the merge tables, or -1.
-fn find_merge(t : &Tokenizer, left : i32, right : i32) -> i32 {
+fn find_merge(t: &Tokenizer, left: i32, right: i32) -> i32 {
   let key = ((left as i64) << 20) | (right as i64);
   return find_i64(t.merge_pairs, t.n_merges, key);
 }
 
 /// The rank of merge `m`, or a rank above all ranks when `m` is -1.
-fn rank_of(t : &Tokenizer, m : i32) -> i32 {
+fn rank_of(t: &Tokenizer, m: i32) -> i32 {
   if m < 0 {
     return 2147483647;
   }
@@ -514,7 +532,7 @@ fn rank_of(t : &Tokenizer, m : i32) -> i32 {
 }
 
 /// Appends the tokens of one piece, whose UTF-8 bytes are `bytes`, to `out`.
-fn bpe(t : &Tokenizer, bytes : &Vec<i32>, out : &mut Vec<i32>) -> void {
+fn bpe(t: &Tokenizer, bytes: &Vec<i32>, out: &mut Vec<i32>) -> void {
   let mut syms = Vec<i32>::new();
   for i in 0..bytes.len() {
     syms.push(unsafe { t.byte_tokens[bytes.get(i)] });
@@ -562,7 +580,13 @@ fn bpe(t : &Tokenizer, bytes : &Vec<i32>, out : &mut Vec<i32>) -> void {
 // ------------------------------------------------------------ encode ---
 
 /// Appends the tokens of text[start..end], which has no added token, to `out`.
-fn encode_ordinary(t : &Tokenizer, text : *const i8, start : i64, end : i64, out : &mut Vec<i32>) -> void {
+fn encode_ordinary(
+  t: &Tokenizer,
+  text: *const i8,
+  start: i64,
+  end: i64,
+  out: &mut Vec<i32>
+) -> void {
   if start >= end {
     return;
   }
@@ -574,11 +598,7 @@ fn encode_ordinary(t : &Tokenizer, text : *const i8, start : i64, end : i64, out
       low = false;
     }
   }
-  let cps = if low {
-    decoded
-  } else {
-    nfc(t, &decoded)
-  };
+  let cps = if low || t.n_decomposed == 0 { decoded } else { nfc(t, &decoded) };
   let n = cps.len();
   let mut i = 0;
   while i < n {
@@ -595,14 +615,14 @@ fn encode_ordinary(t : &Tokenizer, text : *const i8, start : i64, end : i64, out
 }
 
 /// The number of bytes of token `id`.
-pkg fn token_length(t : &Tokenizer, id : i32) -> i64 {
+pkg fn token_length(t: &Tokenizer, id: i32) -> i64 {
   let first = unsafe { t.token_starts[id] };
   let last = unsafe { t.token_starts[id + 1] };
   return (last - first) as i64;
 }
 
 /// The added token whose bytes start at text[at], the longest if several do, or -1.
-fn added_at(t : &Tokenizer, text : *const i8, at : i64, length : i64) -> i32 {
+fn added_at(t: &Tokenizer, text: *const i8, at: i64, length: i64) -> i32 {
   let mut best = -1;
   let mut best_length : i64 = 0;
   for k in 0..t.n_added {
@@ -626,7 +646,7 @@ fn added_at(t : &Tokenizer, text : *const i8, at : i64, length : i64) -> i32 {
 }
 
 /// The token ids of the `length` bytes of UTF-8 text at `text`.
-pub fn encode(t : &Tokenizer, text : *const i8, length : i64) -> Vec<i32> {
+pub fn encode(t: &Tokenizer, text: *const i8, length: i64) -> Vec<i32> {
   let mut out = Vec<i32>::new();
   let mut segment : i64 = 0;
   let mut i : i64 = 0;
@@ -646,14 +666,14 @@ pub fn encode(t : &Tokenizer, text : *const i8, length : i64) -> Vec<i32> {
 }
 
 /// The token ids of the NUL-terminated UTF-8 text at `text`.
-fn encode_c_str(t : &Tokenizer, text : *const i8) -> Vec<i32> {
+fn encode_c_str(t: &Tokenizer, text: *const i8) -> Vec<i32> {
   return encode(t, text, unsafe { strlen(text) });
 }
 
 // ------------------------------------------------------------ decode ---
 
 /// Whether `id` is a special added token, such as <|im_end|>.
-pub fn is_special(t : &Tokenizer, id : i32) -> bool {
+pub fn is_special(t: &Tokenizer, id: i32) -> bool {
   for k in 0..t.n_added {
     if unsafe { t.added_tokens[k] } == id {
       return unsafe { t.added_special[k] } != 0;
@@ -663,7 +683,7 @@ pub fn is_special(t : &Tokenizer, id : i32) -> bool {
 }
 
 /// The id of the added token whose text is `name`, such as "<|im_end|>", or -1.
-fn added_token(t : &Tokenizer, name : *const i8) -> i32 {
+fn added_token(t: &Tokenizer, name: *const i8) -> i32 {
   let length = unsafe { strlen(name) };
   let id = added_at(t, name, 0, length);
   if id >= 0 && token_length(t, id) == length {
@@ -674,7 +694,7 @@ fn added_token(t : &Tokenizer, name : *const i8) -> i32 {
 
 /// Writes the bytes of token `id` to standard output. A token can hold part of a UTF-8
 /// character, so the bytes of the next tokens complete it.
-pub fn write_token(t : &Tokenizer, id : i32) -> void {
+pub fn write_token(t: &Tokenizer, id: i32) -> void {
   assert(id >= 0 && id < t.n_tokens, "the token is not in the vocabulary");
   let first = unsafe { t.token_starts[id] } as i64;
   let size = token_length(t, id);
@@ -685,7 +705,7 @@ pub fn write_token(t : &Tokenizer, id : i32) -> void {
 }
 
 /// Writes the `length` bytes at `text` to standard output.
-pub fn print_bytes(text : *const i8, length : i64) -> void {
+pub fn print_bytes(text: *const i8, length: i64) -> void {
   if length > 0 {
     unsafe { write(1, text, length); }
   }
@@ -701,7 +721,7 @@ struct Text {
 }
 
 /// The bytes of the file at `path`, mapped into memory. An empty file has no bytes.
-pub fn read_text_file(path : *const i8) -> Text {
+pub fn read_text_file(path: *const i8) -> Text {
   let fd : i32 = unsafe { open(path, 0) };
   assert(fd >= 0, "cannot open the text file");
   let size : i64 = unsafe { lseek(fd, 0, 2) };
@@ -709,26 +729,26 @@ pub fn read_text_file(path : *const i8) -> Text {
   if size == 0 {
     unsafe { close(fd); }
     return Text {
-      bytes: unsafe { 0 as *mut i8 }, length: 0
+      bytes: unsafe { 0 as *mut i8 },
+      length: 0
     };
   }
   let base : *mut i8 = unsafe { mmap(0 as *mut i8, size, 1, 1, fd, 0) };
   assert(!tokenizer_map_failed(base), "cannot map the text file into memory");
   unsafe { close(fd); }
-  return Text {
-    bytes: base, length: size
-  };
+  return Text { bytes: base, length: size };
 }
 
 /// The NUL-terminated text at `text`.
-pub fn c_text(text : *const i8) -> Text {
+pub fn c_text(text: *const i8) -> Text {
   return Text {
-    bytes: text as *mut i8, length: unsafe { strlen(text) }
+    bytes: text as *mut i8,
+    length: unsafe { strlen(text) }
   };
 }
 
 /// Copies `length` bytes from `from` to `to`.
-pub fn copy_bytes(to : *mut i8, from : *const i8, length : i64) -> void {
+pub fn copy_bytes(to: *mut i8, from: *const i8, length: i64) -> void {
   let mut i : i64 = 0;
   while i < length {
     unsafe { to[i] = from[i]; }
@@ -740,7 +760,7 @@ pub fn copy_bytes(to : *mut i8, from : *const i8, length : i64) -> void {
 /// The request `text` in the chat format of the Qwen Instruct models, with no system message:
 /// <|im_start|>user, a new line, the text, <|im_end|>, a new line, <|im_start|>assistant and a new
 /// line. The tokens of the whole are not always the tokens of the parts, so this makes one text.
-pub fn chat_text(text : &Text) -> Text {
+pub fn chat_text(text: &Text) -> Text {
   let before = c_text("<|im_start|>user
 ");
   let after = c_text("<|im_end|>
@@ -751,7 +771,5 @@ pub fn chat_text(text : &Text) -> Text {
   copy_bytes(bytes, before.bytes, before.length);
   copy_bytes(offset_mut(bytes, before.length), text.bytes, text.length);
   copy_bytes(offset_mut(bytes, before.length + text.length), after.bytes, after.length);
-  return Text {
-    bytes: bytes, length: length
-  };
+  return Text { bytes: bytes, length: length };
 }

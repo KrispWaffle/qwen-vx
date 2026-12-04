@@ -1,0 +1,910 @@
+//===- qwen4.vx - Qwen app --------------------------------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// One token of a Qwen4 MoE decoder (arch 2, weight file v3) on the GPU:
+// - Hyper-Connections (hc_count residual streams with low-rank gated mixing and per-stream inject)
+// - PLE / Engram n-gram embedding (host-mmap'd 20.48 GB table, signed-sqrt gate, dilated conv1d)
+// - Gated DeltaNet layers with sigmoid output gate
+// - Full attention layers with QSA 4-token block compression indexer + sparse gated attention
+// - Sparse MoE routed experts (BF16 or FP8 block-quantized) + BF16 shared expert
+import core::convert;
+import core::num;
+import core::ptr;
+import std::nn;
+import std::vec;
+import qwen::deltanet;
+import qwen::gated_attention;
+import qwen::model;
+import qwen::simd;
+import qwen::weights;
+
+/// State of one Qwen4 layer. Linear attention layers use `conv` and `s`; full attention layers use
+/// `k`, `v`, `idx_tail`, and `idx_pooled_k`.
+struct Qwen4LayerState {
+  conv : Tensor<f32, [?, ?, ?], Memory::HBM>,
+  s : Tensor<f32, [?, ?, ?], Memory::HBM>,
+  k : Tensor<f16, [?, ?, ?], Memory::HBM>,
+  v : Tensor<f16, [?, ?, ?], Memory::HBM>,
+  idx_tail : Tensor<f32, [?, ?], Memory::HBM>,
+  idx_pooled_k : Tensor<f32, [?, ?], Memory::HBM>,
+}
+
+/// Reusable GPU and host buffers for Qwen4 inference up to `max_seq` tokens.
+struct Qwen4State {
+  max_seq : i32,
+  tok_gpu : Tensor<i32, [?], Memory::HBM>,
+  res_hc : Tensor<f32, [?], Memory::HBM>,
+  hc_xn : Tensor<f32, [?], Memory::HBM>,
+  hc_lo : Tensor<f32, [?], Memory::HBM>,
+  hc_up : Tensor<f32, [?], Memory::HBM>,
+  hc_inject : Tensor<f32, [?], Memory::HBM>,
+  group_scales : Tensor<f32, [?], Memory::HBM>,
+  x : Tensor<f32, [?], Memory::HBM>,
+  block_out : Tensor<f32, [?], Memory::HBM>,
+  proj : Tensor<f32, [?], Memory::HBM>,
+  y : Tensor<f32, [?], Memory::HBM>,
+  q : Tensor<f32, [?, ?], Memory::HBM>,
+  parts : Tensor<f32, [?, ?, ?], Memory::HBM>,
+  dn : DeltaNetScratch,
+  // QSA indexer scratch buffers.
+  idx_qk : Tensor<f32, [?], Memory::HBM>,
+  idx_q : Tensor<f32, [?, ?], Memory::HBM>,
+  idx_scores : Tensor<f32, [?, ?], Memory::HBM>,
+  idx_starts : Tensor<i32, [?], Memory::HBM>,
+  idx_lengths : Tensor<i32, [?], Memory::HBM>,
+  idx_top_groups : Tensor<i32, [?, ?], Memory::HBM>,
+  idx_tokens : Tensor<i32, [?], Memory::HBM>,
+  // PLE scratch and persistent state.
+  ple_ctx : Vec<i64>,
+  e4m3_lut : Vec<f32>,
+  ple_emb : Tensor<f32, [?], Memory::HBM>,
+  ple_k : Tensor<f32, [?], Memory::HBM>,
+  ple_v : Tensor<f32, [?], Memory::HBM>,
+  ple_kn : Tensor<f32, [?], Memory::HBM>,
+  ple_qn : Tensor<f32, [?], Memory::HBM>,
+  ple_gated : Tensor<f32, [?], Memory::HBM>,
+  ple_conv_in : Tensor<f32, [?], Memory::HBM>,
+  ple_conv_state : Tensor<f32, [?, ?], Memory::HBM>,
+  // MoE + shared expert scratch.
+  experts : Experts,
+  shared_id : Tensor<i32, [?], Memory::HBM>,
+  shared_weight : Tensor<f32, [?], Memory::HBM>,
+  shared_mlp : Tensor<f32, [?, ?], Memory::HBM>,
+  logits : Tensor<f32, [?], Memory::HBM>,
+  cos : Tensor<f32, [?, ?], Memory::HBM>,
+  sin : Tensor<f32, [?, ?], Memory::HBM>,
+  layers : Vec<Qwen4LayerState>,
+}
+
+fn q4_zeros_1d(n: i32) -> Tensor<f32, [?], Memory::HBM> {
+  let mut x = Tensor<f32>([n]);
+  for i in 0..n {
+    x[i] = 0.0;
+  }
+  return transfer(x, Memory::HBM);
+}
+
+fn q4_zeros_2d(a: i32, b: i32) -> Tensor<f32, [?, ?], Memory::HBM> {
+  let mut x = Tensor<f32>([a, b]);
+  for i in 0..a {
+    for j in 0..b {
+      x[i][j] = 0.0;
+    }
+  }
+  return transfer(x, Memory::HBM);
+}
+
+/// Lookup table for OCP FP8 E4M3 codes (used on host for PLE n-gram table lookups).
+fn make_e4m3_lut() -> Vec<f32> {
+  let mut lut = Vec<f32>::new();
+  for code in 0..256 {
+    let exp = (code >> 3) & 15;
+    let mant = code & 7;
+    let mut val : f32 = 0.0;
+    if exp == 0 {
+      val = (mant as f32) / 8.0 * 0.015625;
+    } else {
+      let p = f64::powf(2.0, f64::from(exp - 7)) as f32;
+      val = (1.0 + (mant as f32) / 8.0) * p;
+    }
+    if (code & 128) != 0 {
+      val = 0.0 - val;
+    }
+    lut.push(val);
+  }
+  return lut;
+}
+
+/// Allocates all GPU and host state for Qwen4 inference up to `max_seq` positions.
+pub fn new_qwen4_state(c: &Config, max_seq: i32) -> Qwen4State {
+  assert(c.arch == ARCH_QWEN4, "new_qwen4_state: the model is not a Qwen4 model");
+  assert(max_seq > 0 && max_seq <= c.max_positions, "max_seq must be between 1 and max_positions");
+  assert(c.head_dim == 256 && c.rotary_dim % 2 == 0 && c.rotary_dim <= 256, "full attention needs head_dim 256");
+  assert(c.linear_k_dim == 128 && c.linear_v_dim == 128 && c.conv_width == 4, "DeltaNet needs head_dim 128 and conv_width 4");
+  assert(c.indexer_head_dim == 128 && c.indexer_kv_heads == 1, "QSA indexer needs head_dim 128 and 1 kv head");
+  assert(c.indexer_compress_ratio > 0 && c.indexer_budget % c.indexer_compress_ratio == 0, "indexer_budget must be a multiple of compress_ratio");
+
+  let half = c.rotary_dim / 2;
+  let mut hcos = Tensor<f32>([max_seq, half]);
+  let mut hsin = Tensor<f32>([max_seq, half]);
+  for p in 0..max_seq {
+    for i in 0..half {
+      let angle = f64::from(p) / f64::powf(c.rope_theta, f64::from(2 * i) / f64::from(c.rotary_dim));
+      hcos[p][i] = f64::cos(angle) as f32;
+      hsin[p][i] = f64::sin(angle) as f32;
+    }
+  }
+  let rows = (max_seq + 63) / 64 * 64;
+  let max_groups = i32::max((max_seq + c.indexer_compress_ratio - 1) / c.indexer_compress_ratio, 1);
+  let group_budget = c.indexer_budget / c.indexer_compress_ratio;
+  let mut layers = Vec<Qwen4LayerState>::new();
+  for l in 0..c.num_layers {
+    if (l + 1) % c.full_attention_interval == 0 {
+      layers.push(Qwen4LayerState {
+        conv: transfer(Tensor<f32>([1, 1, 1]), Memory::HBM),
+        s: transfer(Tensor<f32>([1, 1, 1]), Memory::HBM),
+        k: transfer(Tensor<f16>([rows, c.num_kv_heads, 256]), Memory::HBM),
+        v: transfer(Tensor<f16>([rows, c.num_kv_heads, 256]), Memory::HBM),
+        idx_tail: q4_zeros_2d(c.indexer_compress_ratio, 128),
+        idx_pooled_k: q4_zeros_2d(max_groups, 128),
+      });
+    } else {
+      layers.push(Qwen4LayerState {
+        conv: deltanet_conv_state(c.linear_k_heads, c.linear_v_heads),
+        s: deltanet_state(c.linear_v_heads),
+        k: transfer(Tensor<f16>([1, 1, 1]), Memory::HBM),
+        v: transfer(Tensor<f16>([1, 1, 1]), Memory::HBM),
+        idx_tail: q4_zeros_2d(1, 1),
+        idx_pooled_k: q4_zeros_2d(1, 1),
+      });
+    }
+  }
+  let hc_dim = c.hc_count * c.hidden_size;
+  let qkv_rows = (2 * c.num_q_heads + 2 * c.num_kv_heads) * 256;
+  let in_rows = (2 * c.linear_k_heads + 2 * c.linear_v_heads) * 128 + 2 * c.linear_v_heads;
+  let idx_qk_rows = (c.indexer_n_heads + c.indexer_kv_heads) * 128;
+  let mut shared_id = Tensor<i32>([1]);
+  shared_id[0] = 0;
+  let mut idx_starts = Tensor<i32>([1]);
+  idx_starts[0] = 0;
+  let mut idx_lengths = Tensor<i32>([1]);
+  idx_lengths[0] = 0;
+  let mut ple_ctx = Vec<i64>::new();
+  let mut ple_state_len = 1;
+  let mut ple_embed = 8;
+  if c.ple_layer_idx >= 0 {
+    for i in 0..c.ple_ngram_size - 1 {
+      ple_ctx.push(c.eos_token_id as i64);
+    }
+    ple_state_len = (c.ple_conv_kernel_size - 1) * c.ple_ngram_size;
+    ple_embed = c.ple_embed_dim;
+  }
+  return Qwen4State {
+    max_seq: max_seq,
+    tok_gpu: transfer(Tensor<i32>([1]), Memory::HBM),
+    res_hc: q4_zeros_1d(hc_dim),
+    hc_xn: q4_zeros_1d(hc_dim),
+    hc_lo: q4_zeros_1d(c.hc_lowrank),
+    hc_up: q4_zeros_1d(hc_dim),
+    hc_inject: q4_zeros_1d(c.hc_count),
+    group_scales: q4_zeros_1d(c.hc_count),
+    x: q4_zeros_1d(c.hidden_size),
+    block_out: q4_zeros_1d(c.hidden_size),
+    proj: q4_zeros_1d(i32::max(qkv_rows, in_rows)),
+    y: q4_zeros_1d(i32::max(c.num_q_heads * 256, c.linear_v_heads * 128)),
+    q: q4_zeros_2d(c.num_q_heads, 256),
+    parts: transfer(gated_attention_scratch(c.num_q_heads), Memory::HBM),
+    dn: deltanet_scratch(c.linear_k_heads, c.linear_v_heads),
+    idx_qk: q4_zeros_1d(idx_qk_rows),
+    idx_q: q4_zeros_2d(c.indexer_n_heads, 128),
+    idx_scores: q4_zeros_2d(1, max_groups),
+    idx_starts: transfer(idx_starts, Memory::HBM),
+    idx_lengths: transfer(idx_lengths, Memory::HBM),
+    idx_top_groups: transfer(Tensor<i32>([1, group_budget]), Memory::HBM),
+    idx_tokens: transfer(Tensor<i32>([c.indexer_budget + c.indexer_compress_ratio]), Memory::HBM),
+    ple_ctx: ple_ctx,
+    e4m3_lut: make_e4m3_lut(),
+    ple_emb: q4_zeros_1d(ple_embed),
+    ple_k: q4_zeros_1d(hc_dim),
+    ple_v: q4_zeros_1d(c.hidden_size),
+    ple_kn: q4_zeros_1d(hc_dim),
+    ple_qn: q4_zeros_1d(hc_dim),
+    ple_gated: q4_zeros_1d(hc_dim),
+    ple_conv_in: q4_zeros_1d(hc_dim),
+    ple_conv_state: q4_zeros_2d(hc_dim, ple_state_len),
+    experts: Experts {
+      router_logits: q4_zeros_1d(c.num_experts + 1),
+      ids: transfer(Tensor<i32>([c.experts_per_token]), Memory::HBM),
+      weights: q4_zeros_1d(c.experts_per_token),
+      mlp: q4_zeros_2d(c.experts_per_token, c.moe_intermediate_size),
+    },
+    shared_id: transfer(shared_id, Memory::HBM),
+    shared_weight: q4_zeros_1d(1),
+    shared_mlp: q4_zeros_2d(1, c.shared_expert_inter),
+    logits: q4_zeros_1d(c.vocab_size),
+    cos: transfer(hcos, Memory::HBM),
+    sin: transfer(hsin, Memory::HBM),
+    layers: layers,
+  };
+}
+
+// ------------------------------------------------ hyper-connection kernels ---
+
+/// Repeats `x` [hidden] into `res_hc` [hc * hidden].
+fn hc_init(
+  res_hc: &mut Tensor<f32, [?], Memory::HBM>,
+  x: &Tensor<f32, [?], Memory::HBM>,
+  hc: i32,
+  hidden: i32
+) -> void {
+  let total = hc * hidden;
+  spawn on(Topology::Device) {
+    for b in 0..(total + 255) / 256 across blocks {
+      for l in 0..256 across lanes {
+        let idx = b * 256 + l;
+        if idx < total {
+          let d = idx % hidden;
+          res_hc[idx] = x[d];
+        }
+      }
+    }
+  }
+  return;
+}
+
+/// Independent RMSNorm over each of `groups` contiguous blocks of `group_size` elements, times `w`.
+fn grouped_rms_norm_f32(
+  y: &mut Tensor<f32, [?], Memory::HBM>,
+  scales: &mut Tensor<f32, [?], Memory::HBM>,
+  x: &Tensor<f32, [?], Memory::HBM>,
+  w: &Tensor<f32, [?], Memory::HBM>,
+  groups: i32,
+  group_size: i32,
+  eps: f32
+) -> void {
+  spawn on(Topology::Device) {
+    for g in 0..groups across blocks {
+      let mut part = unsafe { Tensor<f32, [256], Memory::SMEM>::uninit() };
+      for l in 0..256 across lanes {
+        let base = g * group_size;
+        let mut s : f32 = 0.0;
+        let mut i = l;
+        while i < group_size {
+          let v = x[base + i];
+          s = s + v * v;
+          i = i + 256;
+        }
+        part[l] = s;
+      }
+      let ss = lanes::sum(&part, 256);
+      scales[g] = 1.0 / (ss / (group_size as f32) + eps).sqrt();
+    }
+  }
+  let total = groups * group_size;
+  spawn on(Topology::Device) {
+    for b in 0..(total + 255) / 256 across blocks {
+      for l in 0..256 across lanes {
+        let idx = b * 256 + l;
+        if idx < total {
+          let g = idx / group_size;
+          y[idx] = x[idx] * scales[g] * w[idx];
+        }
+      }
+    }
+  }
+  return;
+}
+
+/// x[i] = silu(x[i] * scale) for i < n.
+fn scale_silu_inplace(x: &mut Tensor<f32, [?], Memory::HBM>, scale: f32, n: i32) -> void {
+  spawn on(Topology::Device) {
+    for b in 0..(n + 255) / 256 across blocks {
+      for l in 0..256 across lanes {
+        let i = b * 256 + l;
+        if i < n {
+          let v = x[i] * scale;
+          x[i] = v / (1.0 + (0.0 - v).fast_exp());
+        }
+      }
+    }
+  }
+  return;
+}
+
+/// out[d] = (1 / hc) * sum_{g=0..hc-1} xn[g * hidden + d] * sigmoid(gate_logits[g * hidden + d]).
+fn hc_weighted_mean(
+  out: &mut Tensor<f32, [?], Memory::HBM>,
+  xn: &Tensor<f32, [?], Memory::HBM>,
+  gate_logits: &Tensor<f32, [?], Memory::HBM>,
+  hc: i32,
+  hidden: i32
+) -> void {
+  let inv_hc = 1.0 / (hc as f32);
+  spawn on(Topology::Device) {
+    for b in 0..(hidden + 255) / 256 across blocks {
+      for l in 0..256 across lanes {
+        let d = b * 256 + l;
+        if d < hidden {
+          let mut acc : f32 = 0.0;
+          for g in 0..hc {
+            let idx = g * hidden + d;
+            let gl = gate_logits[idx];
+            acc = acc + xn[idx] / (1.0 + (0.0 - gl).fast_exp());
+          }
+          out[d] = acc * inv_hc;
+        }
+      }
+    }
+  }
+  return;
+}
+
+/// inject[g] = 2 * sigmoid(inject[g] / hc) for g < hc.
+fn hc_inject_act(inject: &mut Tensor<f32, [?], Memory::HBM>, hc: i32) -> void {
+  let inv_hc = 1.0 / (hc as f32);
+  spawn on(Topology::Device) {
+    for b in 0..1 across blocks {
+      for l in 0..32 across lanes {
+        if l < hc {
+          let v = inject[l] * inv_hc;
+          inject[l] = 2.0 / (1.0 + (0.0 - v).fast_exp());
+        }
+      }
+    }
+  }
+  return;
+}
+
+/// res_hc[g * hidden + d] += inject[g] * block_out[d].
+fn hc_combine(
+  res_hc: &mut Tensor<f32, [?], Memory::HBM>,
+  block_out: &Tensor<f32, [?], Memory::HBM>,
+  inject: &Tensor<f32, [?], Memory::HBM>,
+  hc: i32,
+  hidden: i32
+) -> void {
+  let total = hc * hidden;
+  spawn on(Topology::Device) {
+    for b in 0..(total + 255) / 256 across blocks {
+      for l in 0..256 across lanes {
+        let idx = b * 256 + l;
+        if idx < total {
+          let g = idx / hidden;
+          let d = idx - g * hidden;
+          res_hc[idx] = res_hc[idx] + inject[g] * block_out[d];
+        }
+      }
+    }
+  }
+  return;
+}
+
+/// Runs one Qwen4 hyper-connection mix (and computes per-stream inject weights when `has_inject`).
+fn hc_mix(
+  out: &mut Tensor<f32, [?], Memory::HBM>,
+  inject: &mut Tensor<f32, [?], Memory::HBM>,
+  scales: &mut Tensor<f32, [?], Memory::HBM>,
+  xn: &mut Tensor<f32, [?], Memory::HBM>,
+  lo: &mut Tensor<f32, [?], Memory::HBM>,
+  up: &mut Tensor<f32, [?], Memory::HBM>,
+  res_hc: &Tensor<f32, [?], Memory::HBM>,
+  hc_w: &HyperConnWeights,
+  hc: i32,
+  lr: i32,
+  hidden: i32,
+  eps: f32,
+  has_inject: bool
+) -> void {
+  let hc_dim = hc * hidden;
+  grouped_rms_norm_f32(xn, scales, res_hc, &hc_w.norm, hc, hidden, eps);
+  matvec(lo, &hc_w.down, xn, lr, hc_dim);
+  scale_silu_inplace(lo, 1.0 / (hc as f32), lr);
+  matvec(up, &hc_w.up, lo, hc_dim, lr);
+  hc_weighted_mean(out, xn, up, hc, hidden);
+  if has_inject {
+    nn_matvec(inject, &hc_w.inject, xn, hc, hc_dim);
+    hc_inject_act(inject, hc);
+  }
+  return;
+}
+
+// ------------------------------------------------------------- PLE kernels ---
+
+/// Computes the PLE n-gram embedding for `token_id` on the host from the mmap'd `w.ple.ngram`
+/// table (keeping 20.48 GB out of GPU VRAM) and uploads the small [ple_embed_dim] f32 vector.
+fn ple_lookup_host(w: &Qwen4Weights, s: &mut Qwen4State, token_id: i32) -> void {
+  let c = &w.config;
+  let ngram = c.ple_ngram_size;
+  let heads_per = c.ple_heads_per_ngram;
+  let ple_embed = c.ple_embed_dim;
+  let ple_hd = w.ple.ngram_head_dim;
+  let eos = c.eos_token_id as i64;
+
+  // Build shifted context [tok, prev_1, ..., prev_{ngram-1}] with EOS window reset.
+  let mut ctx = Vec<i64>::new();
+  ctx.push(token_id as i64);
+  let mut hit_eos = false;
+  for j in 1..ngram {
+    let prev_tok = s.ple_ctx.get(j - 1);
+    if hit_eos || prev_tok == eos {
+      ctx.push(eos);
+      hit_eos = true;
+    } else {
+      ctx.push(prev_tok);
+    }
+  }
+  // Shift persistent context right and insert current token at index 0.
+  let mut j = ngram - 2;
+  while j > 0 {
+    s.ple_ctx.set(j, s.ple_ctx.get(j - 1));
+    j = j - 1;
+  }
+  if ngram > 1 {
+    s.ple_ctx.set(0, token_id as i64);
+  }
+
+  let mut emb = Tensor<f32>([ple_embed]);
+  let scale = w.ple.ngram_scale;
+  let ptr = w.ple.ngram_ptr;
+  let is_fp8 = w.ple.ngram_is_fp8;
+  for n in 2..ngram + 1 {
+    let mut mixed = ctx.get(0) * w.ple.multipliers.get(0);
+    for k in 1..n {
+      mixed = mixed ^ (ctx.get(k) * w.ple.multipliers.get(k));
+    }
+    for g in 0..heads_per {
+      let h = (n - 2) * heads_per + g;
+      let row = (mixed % w.ple.head_vocab_sizes.get(h)) + w.ple.head_offsets.get(h);
+      assert(row >= 0 && row < w.ple.ngram_rows, "ple_lookup_host: n-gram row out of bounds");
+      let dst = h * ple_hd;
+      if is_fp8 {
+        let row_ptr : *mut i8 = offset_mut(ptr, row * (ple_hd as i64));
+        for d in 0..ple_hd {
+          let code : i32 = i32::from(unsafe { row_ptr[d as i64] }) & 255;
+          emb[dst + d] = s.e4m3_lut.get(code) * scale;
+        }
+      } else {
+        let row_ptr : *mut bf16 = offset_mut(ptr, row * (ple_hd as i64) * 2);
+        for d in 0..ple_hd {
+          emb[dst + d] = (unsafe { row_ptr[d as i64] } as f32) * scale;
+        }
+      }
+    }
+  }
+  s.ple_emb = transfer(emb, Memory::HBM);
+  return;
+}
+
+/// Computes PLE signed-sqrt stream gate: gated[g, d] = sigmoid(sign(dot_g) * sqrt(max(|dot_g|, 1e-6))) * val[d].
+fn ple_gate_streams(
+  gated: &mut Tensor<f32, [?], Memory::HBM>,
+  scales: &mut Tensor<f32, [?], Memory::HBM>,
+  kn: &Tensor<f32, [?], Memory::HBM>,
+  qn: &Tensor<f32, [?], Memory::HBM>,
+  val: &Tensor<f32, [?], Memory::HBM>,
+  hc: i32,
+  hidden: i32
+) -> void {
+  let inv_sqrt_h = 1.0 / (hidden as f32).sqrt();
+  spawn on(Topology::Device) {
+    for g in 0..hc across blocks {
+      let mut part = unsafe { Tensor<f32, [256], Memory::SMEM>::uninit() };
+      for l in 0..256 across lanes {
+        let base = g * hidden;
+        let mut acc : f32 = 0.0;
+        let mut i = l;
+        while i < hidden {
+          acc = acc + kn[base + i] * qn[base + i];
+          i = i + 256;
+        }
+        part[l] = acc;
+      }
+      let dot_raw = lanes::sum(&part, 256);
+      let dot = dot_raw * inv_sqrt_h;
+      let mut ab = dot;
+      if ab < 0.0 {
+        ab = 0.0 - ab;
+      }
+      if ab < 0.000001 {
+        ab = 0.000001;
+      }
+      let mut sg = ab.sqrt();
+      if dot < 0.0 {
+        sg = 0.0 - sg;
+      } else if dot == 0.0 {
+        sg = 0.0;
+      }
+      scales[g] = 1.0 / (1.0 + (0.0 - sg).fast_exp());
+    }
+  }
+  let total = hc * hidden;
+  spawn on(Topology::Device) {
+    for b in 0..(total + 255) / 256 across blocks {
+      for l in 0..256 across lanes {
+        let idx = b * 256 + l;
+        if idx < total {
+          let g = idx / hidden;
+          let d = idx - g * hidden;
+          gated[idx] = scales[g] * val[d];
+        }
+      }
+    }
+  }
+  return;
+}
+
+/// PLE dilated causal depthwise conv1d + SiLU + residual add into `res_hc`.
+fn ple_dilated_conv_add(
+  res_hc: &mut Tensor<f32, [?], Memory::HBM>,
+  conv_state: &mut Tensor<f32, [?, ?], Memory::HBM>,
+  gated: &Tensor<f32, [?], Memory::HBM>,
+  conv_in: &Tensor<f32, [?], Memory::HBM>,
+  conv_w: &Tensor<f32, [?], Memory::HBM>,
+  hc_dim: i32,
+  kernel: i32,
+  dilation: i32
+) -> void {
+  let state_len = (kernel - 1) * dilation;
+  spawn on(Topology::Device) {
+    for b in 0..(hc_dim + 255) / 256 across blocks {
+      for l in 0..256 across lanes {
+        let c = b * 256 + l;
+        if c < hc_dim {
+          let x_cur = conv_in[c];
+          let mut acc = conv_w[c * kernel + (kernel - 1)] * x_cur;
+          for j in 0..kernel - 1 {
+            acc = acc + conv_w[c * kernel + j] * conv_state[c][j * dilation];
+          }
+          for t in 0..state_len - 1 {
+            conv_state[c][t] = conv_state[c][t + 1];
+          }
+          conv_state[c][state_len - 1] = x_cur;
+          let act = acc / (1.0 + (0.0 - acc).fast_exp());
+          res_hc[c] = res_hc[c] + gated[c] + act;
+        }
+      }
+    }
+  }
+  return;
+}
+
+// ----------------------------------------------------- QSA indexer kernels ---
+
+/// Norms + partial RoPE on indexer Q (`idx_q_heads` heads of 128), and appends raw indexer K into
+/// `idx_tail`, pooling completed groups of `compress_ratio` tokens into `idx_pooled_k`.
+fn qsa_update_and_q(
+  idx_q_out: &mut Tensor<f32, [?, ?], Memory::HBM>,
+  idx_tail: &mut Tensor<f32, [?, ?], Memory::HBM>,
+  idx_pooled_k: &mut Tensor<f32, [?, ?], Memory::HBM>,
+  idx_qk: &Tensor<f32, [?], Memory::HBM>,
+  idx_q_norm: &Tensor<f32, [?], Memory::HBM>,
+  idx_k_norm: &Tensor<f32, [?], Memory::HBM>,
+  cos: &Tensor<f32, [?, ?], Memory::HBM>,
+  sin: &Tensor<f32, [?, ?], Memory::HBM>,
+  pos: i32,
+  idx_q_heads: i32,
+  rot: i32,
+  compress_ratio: i32,
+  eps: f32
+) -> void {
+  let half = rot / 2;
+  spawn on(Topology::Device) {
+    for h in 0..idx_q_heads across blocks {
+      let mut x = unsafe { Tensor<f32, [128], Memory::SMEM>::uninit() };
+      let mut part = unsafe { Tensor<f32, [128], Memory::SMEM>::uninit() };
+      for i in 0..128 across lanes {
+        let a = idx_qk[h * 128 + i];
+        x[i] = a;
+        part[i] = a * a;
+      }
+      let ss = lanes::sum(&part, 128);
+      let inv = 1.0 / (ss / 128.0 + eps).sqrt();
+      for i in 0..128 across lanes {
+        let a = x[i] * inv * idx_q_norm[i];
+        let mut r = a;
+        if i < rot {
+          let mut j = i;
+          let mut sign : f32 = -1.0;
+          let mut partner = i + half;
+          if i >= half {
+            j = i - half;
+            sign = 1.0;
+            partner = i - half;
+          }
+          let b = x[partner] * inv * idx_q_norm[partner];
+          r = a * cos[pos][j] + sign * b * sin[pos][j];
+        }
+        idx_q_out[h][i] = r;
+      }
+    }
+  }
+  let slot = pos % compress_ratio;
+  let group_idx = pos / compress_ratio;
+  let start_pos = group_idx * compress_ratio;
+  let do_pool = (pos + 1) % compress_ratio == 0;
+  spawn on(Topology::Device) {
+    for b in 0..1 across blocks {
+      let mut x = unsafe { Tensor<f32, [128], Memory::SMEM>::uninit() };
+      let mut part = unsafe { Tensor<f32, [128], Memory::SMEM>::uninit() };
+      for i in 0..128 across lanes {
+        idx_tail[slot][i] = idx_qk[idx_q_heads * 128 + i];
+        let mut a : f32 = 0.0;
+        if do_pool {
+          let mut sum : f32 = 0.0;
+          for t in 0..compress_ratio {
+            sum = sum + idx_tail[t][i];
+          }
+          a = sum / (compress_ratio as f32);
+        }
+        x[i] = a;
+        part[i] = a * a;
+      }
+      let ss = lanes::sum(&part, 128);
+      let inv = 1.0 / (ss / 128.0 + eps).sqrt();
+      for i in 0..128 across lanes {
+        if do_pool {
+          let a = x[i] * inv * idx_k_norm[i];
+          let mut r = a;
+          if i < rot {
+            let mut j = i;
+            let mut sign : f32 = -1.0;
+            let mut partner = i + half;
+            if i >= half {
+              j = i - half;
+              sign = 1.0;
+              partner = i - half;
+            }
+            let b = x[partner] * inv * idx_k_norm[partner];
+            r = a * cos[start_pos][j] + sign * b * sin[start_pos][j];
+          }
+          idx_pooled_k[group_idx][i] = r;
+        }
+      }
+    }
+  }
+  return;
+}
+
+/// Scores every completed compression group `0..complete_groups`:
+/// scores[0][g] = sum_{h=0..idx_q_heads-1} max(0, idx_q[h] . pooled_k[g]) / sqrt(128).
+fn qsa_score_groups(
+  scores: &mut Tensor<f32, [?, ?], Memory::HBM>,
+  idx_q: &Tensor<f32, [?, ?], Memory::HBM>,
+  pooled_k: &Tensor<f32, [?, ?], Memory::HBM>,
+  complete_groups: i32,
+  idx_q_heads: i32
+) -> void {
+  spawn on(Topology::Device) {
+    for g in 0..complete_groups across blocks {
+      for s in 0..1 across subgroups {
+        for l in 0..32 across lanes(32) {
+          let d = 4 * l;
+          let k0 = pooled_k[g][d];
+          let k1 = pooled_k[g][d + 1];
+          let k2 = pooled_k[g][d + 2];
+          let k3 = pooled_k[g][d + 3];
+          let mut total : f32 = 0.0;
+          for h in 0..idx_q_heads {
+            let dot = simd_sum(idx_q[h][d] * k0 + idx_q[h][d + 1] * k1 + idx_q[h][d + 2] * k2 + idx_q[h][d + 3] * k3);
+            if dot > 0.0 {
+              total = total + dot;
+            }
+          }
+          if l == 0 {
+            scores[0][g] = total * 0.08838834764831845;
+          }
+        }
+      }
+    }
+  }
+  return;
+}
+
+/// Sets `t[0] = v` on GPU.
+fn set_i32_0(t: &mut Tensor<i32, [?], Memory::HBM>, v: i32) -> void {
+  spawn on(Topology::Device) {
+    for b in 0..1 across blocks {
+      for l in 0..1 across lanes {
+        t[l] = v;
+      }
+    }
+  }
+  return;
+}
+
+/// Expands `group_budget` selected group indices into `group_budget * compress_ratio` KV indices,
+/// plus any incomplete tail tokens `complete_groups * compress_ratio ..= pos`.
+fn qsa_expand_indices(
+  tokens_out: &mut Tensor<i32, [?], Memory::HBM>,
+  top_groups: &Tensor<i32, [?, ?], Memory::HBM>,
+  group_budget: i32,
+  compress_ratio: i32,
+  pos: i32
+) -> void {
+  let complete_groups = (pos + 1) / compress_ratio;
+  let tail_start = complete_groups * compress_ratio;
+  let tail_len = pos + 1 - tail_start;
+  let budget_tokens = group_budget * compress_ratio;
+  let total = budget_tokens + tail_len;
+  spawn on(Topology::Device) {
+    for b in 0..(total + 255) / 256 across blocks {
+      for l in 0..256 across lanes {
+        let i = b * 256 + l;
+        if i < budget_tokens {
+          let g = i / compress_ratio;
+          let o = i - g * compress_ratio;
+          tokens_out[i] = top_groups[0][g] * compress_ratio + o;
+        } else if i < total {
+          tokens_out[i] = tail_start + (i - budget_tokens);
+        }
+      }
+    }
+  }
+  return;
+}
+
+// -------------------------------------------------------------- MoE helpers ---
+
+fn zero_f32_gpu(y: &mut Tensor<f32, [?], Memory::HBM>, n: i32) -> void {
+  spawn on(Topology::Device) {
+    for b in 0..(n + 255) / 256 across blocks {
+      for l in 0..256 across lanes {
+        let i = b * 256 + l;
+        if i < n {
+          y[i] = 0.0;
+        }
+      }
+    }
+  }
+  return;
+}
+
+fn q4_shared_gate(
+  out: &mut Tensor<f32, [?], Memory::HBM>,
+  logits: &Tensor<f32, [?], Memory::HBM>,
+  at: i32
+) -> void {
+  spawn on(Topology::Device) {
+    for b in 0..1 across blocks {
+      for l in 0..1 across lanes {
+        out[l] = 1.0 / (1.0 + (0.0 - logits[at]).fast_exp());
+      }
+    }
+  }
+  return;
+}
+
+/// Computes MoE + shared expert output into `out` (overwriting `out`). Supports BF16 and FP8
+/// routed experts (`FORMAT_FP8_MOE` / `FORMAT_FP8`) and BF16 or FP8 shared experts.
+fn moe_qwen4(
+  e: &mut Experts,
+  out: &mut Tensor<f32, [?], Memory::HBM>,
+  xn: &Tensor<f32, [?], Memory::HBM>,
+  shared_weight: &mut Tensor<f32, [?], Memory::HBM>,
+  shared_mlp: &mut Tensor<f32, [?, ?], Memory::HBM>,
+  shared_id: &Tensor<i32, [?], Memory::HBM>,
+  layer: &Qwen4Layer,
+  c: &Config
+) -> void {
+  let k = c.experts_per_token;
+  let inter = c.moe_intermediate_size;
+  let shared = c.shared_expert_inter;
+  let hidden = c.hidden_size;
+  zero_f32_gpu(out, hidden);
+  nn_matvec(&mut e.router_logits, &layer.router, xn, c.num_experts + 1, hidden);
+  nn_top_k(&mut e.ids, &mut e.weights, &e.router_logits, c.num_experts, k);
+  q4_shared_gate(shared_weight, &e.router_logits, c.num_experts);
+  if layer.shared_gate_up.dtype == F8E4M3 {
+    nn_moe_swiglu_fp8(shared_mlp, &layer.shared_gate_up.codes, &layer.shared_gate_up.scales, shared_id, xn, 1, shared, hidden, 1);
+    nn_moe_down_fp8_add(out, &layer.shared_down.codes, &layer.shared_down.scales, shared_id, shared_weight, shared_mlp, 1, hidden, shared, 1);
+  } else {
+    assert(layer.shared_gate_up.dtype == BF16 && layer.shared_down.dtype == BF16, "shared expert must be bf16 or fp8");
+    nn_moe_swiglu(shared_mlp, &layer.shared_gate_up.bf16, shared_id, xn, 1, shared, hidden, 1);
+    nn_moe_down_add(out, &layer.shared_down.bf16, shared_id, shared_weight, shared_mlp, 1, hidden, shared, 1);
+  }
+  if layer.gate_up.dtype == F8E4M3 {
+    assert(layer.down.dtype == F8E4M3, "routed experts gate_up and down must have the same dtype");
+    nn_moe_swiglu_fp8(&mut e.mlp, &layer.gate_up.codes, &layer.gate_up.scales, &e.ids, xn, k, inter, hidden, c.num_experts);
+    nn_moe_down_fp8_add(out, &layer.down.codes, &layer.down.scales, &e.ids, &e.weights, &e.mlp, k, hidden, inter, c.num_experts);
+  } else {
+    assert(layer.gate_up.dtype == BF16 && layer.down.dtype == BF16, "routed experts must be bf16 or fp8");
+    nn_moe_swiglu(&mut e.mlp, &layer.gate_up.bf16, &e.ids, xn, k, inter, hidden, c.num_experts);
+    nn_moe_down_add(out, &layer.down.bf16, &e.ids, &e.weights, &e.mlp, k, hidden, inter, c.num_experts);
+  }
+  return;
+}
+
+// ------------------------------------------------------------- forward pass ---
+
+/// Runs one token `token_id` at position `pos` through all Qwen4 layers, updating `s.res_hc` and
+/// all per-layer caches (DeltaNet state, KV cache, QSA indexer cache, PLE conv & n-gram state).
+pub fn run_qwen4_token(w: &Qwen4Weights, s: &mut Qwen4State, token_id: i32, pos: i32) -> void {
+  let c = &w.config;
+  let eps = c.rms_norm_eps as f32;
+  assert(pos >= 0 && pos < s.max_seq, "the position is past the end of the KV cache");
+  assert(token_id >= 0 && token_id < c.vocab_size, "token_id is out of vocabulary range");
+
+  let hidden = c.hidden_size;
+  let hc = c.hc_count;
+  let lr = c.hc_lowrank;
+  let hc_dim = hc * hidden;
+  let kh = c.linear_k_heads;
+  let vh = c.linear_v_heads;
+  let z_at = (2 * kh + vh) * 128;
+  let b_at = z_at + vh * 128;
+  let a_at = b_at + vh;
+  let qkv_rows = (2 * c.num_q_heads + 2 * c.num_kv_heads) * 256;
+  let idx_qk_rows = (c.indexer_n_heads + c.indexer_kv_heads) * 128;
+  let cr = c.indexer_compress_ratio;
+  let group_budget = c.indexer_budget / cr;
+
+  set_i32_0(&mut s.tok_gpu, token_id);
+  nn_embed(&mut s.x, &w.embed, &s.tok_gpu, hidden);
+  hc_init(&mut s.res_hc, &s.x, hc, hidden);
+  if w.ple.present {
+    ple_lookup_host(w, s, token_id);
+  }
+
+  let mut l = 0;
+  for ls in s.layers.iter_mut() {
+    let layer = &w.layers[l];
+    if w.ple.present && l == c.ple_layer_idx {
+      matvec(&mut s.ple_k, &w.ple.key_proj, &s.ple_emb, hc_dim, c.ple_embed_dim);
+      matvec(&mut s.ple_v, &w.ple.value_proj, &s.ple_emb, hidden, c.ple_embed_dim);
+      grouped_rms_norm_f32(&mut s.ple_kn, &mut s.group_scales, &s.ple_k, &w.ple.norm_key, hc, hidden, eps);
+      grouped_rms_norm_f32(&mut s.ple_qn, &mut s.group_scales, &s.res_hc, &w.ple.norm_query, hc, hidden, eps);
+      ple_gate_streams(&mut s.ple_gated, &mut s.group_scales, &s.ple_kn, &s.ple_qn, &s.ple_v, hc, hidden);
+      grouped_rms_norm_f32(&mut s.ple_conv_in, &mut s.group_scales, &s.ple_gated, &w.ple.norm_conv, hc, hidden, eps);
+      ple_dilated_conv_add(&mut s.res_hc, &mut s.ple_conv_state, &s.ple_gated, &s.ple_conv_in, &w.ple.conv, hc_dim, c.ple_conv_kernel_size, c.ple_ngram_size);
+    }
+
+    hc_mix(&mut s.x, &mut s.hc_inject, &mut s.group_scales, &mut s.hc_xn, &mut s.hc_lo, &mut s.hc_up, &s.res_hc, &layer.attn_hc, hc, lr, hidden, eps, true);
+    if layer.full_attention {
+      matvec(&mut s.proj, &layer.qkv, &s.x, qkv_rows, hidden);
+      gated_norm_rope_and_store(&mut s.q, &mut ls.k, &mut ls.v, &s.proj, &layer.q_norm, &layer.k_norm, &s.cos, &s.sin, pos, c.num_q_heads, c.num_kv_heads, c.rotary_dim, eps);
+      matvec(&mut s.idx_qk, &layer.idx_qk, &s.x, idx_qk_rows, hidden);
+      qsa_update_and_q(&mut s.idx_q, &mut ls.idx_tail, &mut ls.idx_pooled_k, &s.idx_qk, &layer.idx_q_norm, &layer.idx_k_norm, &s.cos, &s.sin, pos, c.indexer_n_heads, c.rotary_dim, cr, eps);
+      let complete_groups = (pos + 1) / cr;
+      if complete_groups <= group_budget {
+        gated_attention(&mut s.y, &mut s.parts, &s.q, &ls.k, &ls.v, &s.proj, pos, c.num_q_heads, c.num_kv_heads);
+      } else {
+        qsa_score_groups(&mut s.idx_scores, &s.idx_q, &ls.idx_pooled_k, complete_groups, c.indexer_n_heads);
+        set_i32_0(&mut s.idx_lengths, complete_groups);
+        nn_top_k_long(&mut s.idx_top_groups, &s.idx_scores, &s.idx_starts, &s.idx_lengths, 1, group_budget);
+        qsa_expand_indices(&mut s.idx_tokens, &s.idx_top_groups, group_budget, cr, pos);
+        let n_sel = group_budget * cr + (pos + 1 - complete_groups * cr);
+        gated_attention_sparse(&mut s.y, &mut s.parts, &s.q, &ls.k, &ls.v, &s.proj, &s.idx_tokens, n_sel, c.num_q_heads, c.num_kv_heads);
+      }
+      matvec(&mut s.block_out, &layer.attn_out, &s.y, hidden, c.num_q_heads * 256);
+    } else {
+      matvec(&mut s.proj, &layer.linear_in, &s.x, a_at + vh, hidden);
+      deltanet_step_sigmoid(&mut s.y, &mut ls.conv, &mut ls.s, &mut s.dn, &s.proj, &layer.conv, &layer.neg_a, &layer.dt_bias, &layer.linear_norm, z_at, b_at, a_at, kh, vh, eps);
+      matvec(&mut s.block_out, &layer.linear_out, &s.y, hidden, vh * 128);
+    }
+    hc_combine(&mut s.res_hc, &s.block_out, &s.hc_inject, hc, hidden);
+
+    hc_mix(&mut s.x, &mut s.hc_inject, &mut s.group_scales, &mut s.hc_xn, &mut s.hc_lo, &mut s.hc_up, &s.res_hc, &layer.mlp_hc, hc, lr, hidden, eps, true);
+    moe_qwen4(&mut s.experts, &mut s.block_out, &s.x, &mut s.shared_weight, &mut s.shared_mlp, &s.shared_id, layer, c);
+    hc_combine(&mut s.res_hc, &s.block_out, &s.hc_inject, hc, hidden);
+
+    l = l + 1;
+  }
+  return;
+}
+
+/// Computes logits from `s.res_hc` via `final_hc` + `lm_head`, and writes the argmax token to `next`.
+pub fn predict_qwen4(
+  w: &Qwen4Weights,
+  s: &mut Qwen4State,
+  next: &mut Tensor<i32, [?], Memory::HBM>
+) -> void {
+  let c = &w.config;
+  hc_mix(&mut s.x, &mut s.hc_inject, &mut s.group_scales, &mut s.hc_xn, &mut s.hc_lo, &mut s.hc_up, &s.res_hc, &w.final_hc, c.hc_count, c.hc_lowrank, c.hidden_size, c.rms_norm_eps as f32, false);
+  matvec(&mut s.logits, &w.lm_head, &s.x, c.vocab_size, c.hidden_size);
+  nn_argmax(next, &s.logits, c.vocab_size);
+  return;
+}

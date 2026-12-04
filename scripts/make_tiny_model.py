@@ -129,6 +129,58 @@ QWEN35_CONFIG = {
 # The same, with the MTP layer.
 QWEN35_MTP_CONFIG = dict(QWEN35_CONFIG, text_config=dict(QWEN35_TEXT_CONFIG, mtp_num_hidden_layers=1,
                                                          mtp_use_dedicated_embeddings=False))
+QWEN4_TEXT_CONFIG = {
+    "model_type": "qwen4_moe_text",
+    "hidden_size": 256,
+    "num_hidden_layers": 4,
+    "num_attention_heads": 4,
+    "num_key_value_heads": 2,
+    "head_dim": 256,
+    "linear_num_key_heads": 2,
+    "linear_num_value_heads": 4,
+    "linear_key_head_dim": 128,
+    "linear_value_head_dim": 128,
+    "linear_conv_kernel_dim": 4,
+    "output_gate_type": "sigmoid",
+    "full_attention_interval": 4,
+    "layer_types": ["linear_attention"] * 3 + ["full_attention"],
+    "num_experts": 8,
+    "num_experts_per_tok": 2,
+    "moe_intermediate_size": 128,
+    "shared_expert_intermediate_size": 128,
+    "norm_topk_prob": True,
+    "hc_count": 4,
+    "hc_lowrank": 64,
+    "indexer_n_heads": 4,
+    "indexer_kv_heads": 1,
+    "indexer_head_dim": 128,
+    "indexer_budget": 16,
+    "indexer_compress_ratio": 4,
+    "ple_layer_ids": [2],
+    "ngram_size": 3,
+    "heads_per_ngram": 4,
+    "ple_conv_kernel_size": 4,
+    "ple_embed_dim": 256,
+    "ngram_vocab_size_base": 50,
+    "make_ngram_vocab_size_divisible_by": 16,
+    "vocab_size": 256,
+    "max_position_embeddings": 128,
+    "eos_token_id": 255,
+    "rms_norm_eps": 1e-6,
+    "hidden_act": "silu",
+    "attention_bias": False,
+    "tie_word_embeddings": False,
+    "partial_rotary_factor": 0.25,
+    "rope_parameters": {"rope_type": "default", "rope_theta": 10000000, "partial_rotary_factor": 0.25,
+                        "mrope_section": [11, 11, 10], "mrope_interleaved": True},
+    "dtype": "bfloat16",
+}
+QWEN4_CONFIG = {
+    "architectures": ["Qwen4MoeForConditionalGeneration"],
+    "model_type": "qwen4_moe",
+    "tie_word_embeddings": False,
+    "text_config": QWEN4_TEXT_CONFIG,
+}
 SEED = 0x2545F4914F6CDD1D
 
 
@@ -311,15 +363,146 @@ def tiny_qwen35_model(mtp=False):
     return tensors
 
 
+def tiny_qwen4_model():
+    """The tensors of the tiny Qwen4 MoE model, with Hugging Face names (bf16 + i64 PLE tables)."""
+    c = QWEN4_TEXT_CONFIG
+    hidden, head_dim, inter = c["hidden_size"], c["head_dim"], c["moe_intermediate_size"]
+    heads, kv_heads, experts = c["num_attention_heads"], c["num_key_value_heads"], c["num_experts"]
+    hc, lr = c["hc_count"], c["hc_lowrank"]
+    hc_dim = hc * hidden
+    k_total = c["linear_num_key_heads"] * c["linear_key_head_dim"]
+    v_heads = c["linear_num_value_heads"]
+    v_total = v_heads * c["linear_value_head_dim"]
+    shared = c["shared_expert_intermediate_size"]
+    idx_q, idx_kv, idx_d = c["indexer_n_heads"], c["indexer_kv_heads"], c["indexer_head_dim"]
+    ple_layer_idx = c["ple_layer_ids"][0] - 1
+    ngram_size = c["ngram_size"]
+    ple_heads = (ngram_size - 1) * c["heads_per_ngram"]
+    ple_embed = c["ple_embed_dim"]
+    ple_hd = ple_embed // ple_heads
+
+    # Prime vocab sizes and offsets for the PLE n-gram heads, matching Qwen4MoeTextNGramEmbedding.
+    prime = c["ngram_vocab_size_base"] - 1
+    head_vocab_sizes, head_offsets, total_vocab = [], [], 0
+    for _ in range(ple_heads):
+        prime += 1
+        while not qwen_weights._is_prime(prime):
+            prime += 1
+        head_vocab_sizes.append(prime)
+        head_offsets.append(total_vocab)
+        total_vocab += prime
+    div = c["make_ngram_vocab_size_divisible_by"]
+    padded_vocab = -(-total_vocab // div) * div
+
+    # Deterministic odd multipliers < (2^63 - 1) // vocab_size, matching _build_layer_multipliers.
+    max_long = (1 << 63) - 1
+    half_bound = max(1, (max_long // max(c["vocab_size"], 1)) // 2)
+    mask64 = (1 << 64) - 1
+    multipliers = []
+    for idx in range(ngram_size):
+        v = (42 + 0x9E3779B97F4A7C15 * (idx + 1)) & mask64
+        v = (v + 0x9E3779B97F4A7C15) & mask64
+        v = ((v ^ (v >> 30)) * 0xBF58476D1CE4E5B9) & mask64
+        v = ((v ^ (v >> 27)) * 0x94D049BB133111EB) & mask64
+        v = (v ^ (v >> 31)) & mask64
+        multipliers.append(2 * (v % half_bound) + 1)
+
+    src = "model.language_model."
+    shapes = {src + "embed_tokens.weight": (c["vocab_size"], hidden)}
+    i64_tensors = {}
+    for layer, kind in enumerate(c["layer_types"]):
+        p = f"{src}layers.{layer}."
+        if layer == ple_layer_idx:
+            pe = p + "ple.ple_embedding."
+            i64_tensors[pe + "layer_multipliers"] = np.array(multipliers, dtype=np.int64)
+            i64_tensors[pe + "ngram_heads_offsets"] = np.array(head_offsets, dtype=np.int64)
+            i64_tensors[pe + "ngram_heads_vocab_sizes"] = np.array(head_vocab_sizes, dtype=np.int64)
+            shapes[pe + "ngram_embedding.weight"] = (padded_vocab, ple_hd)
+            shapes[p + "ple.key_proj.weight"] = (hc_dim, ple_embed)
+            shapes[p + "ple.value_proj.weight"] = (hidden, ple_embed)
+            shapes[p + "ple.norm_key.weight"] = (hc_dim,)
+            shapes[p + "ple.norm_query.weight"] = (hc_dim,)
+            shapes[p + "ple.norm_conv.weight"] = (hc_dim,)
+            shapes[p + "ple.conv1d.weight"] = (hc_dim, 1, c["ple_conv_kernel_size"])
+        for hc_name in ("attn_hyper_connection.", "mlp_hyper_connection."):
+            shapes[p + hc_name + "hc_norm.weight"] = (hc_dim,)
+            shapes[p + hc_name + "input_mix_weight_down.weight"] = (lr, hc_dim)
+            shapes[p + hc_name + "input_mix_weight_up.weight"] = (hc_dim, lr)
+            shapes[p + hc_name + "block_inject_weight.weight"] = (hc, hc_dim)
+        if kind == "full_attention":
+            shapes[p + "self_attn.q_proj.weight"] = (heads * head_dim * 2, hidden)
+            shapes[p + "self_attn.k_proj.weight"] = (kv_heads * head_dim, hidden)
+            shapes[p + "self_attn.v_proj.weight"] = (kv_heads * head_dim, hidden)
+            shapes[p + "self_attn.o_proj.weight"] = (hidden, heads * head_dim)
+            shapes[p + "self_attn.q_norm.weight"] = (head_dim,)
+            shapes[p + "self_attn.k_norm.weight"] = (head_dim,)
+            shapes[p + "self_attn.indexer.index_qk_proj.weight"] = ((idx_q + idx_kv) * idx_d, hidden)
+            shapes[p + "self_attn.indexer.q_layernorm.weight"] = (idx_d,)
+            shapes[p + "self_attn.indexer.k_layernorm.weight"] = (idx_d,)
+        else:
+            shapes[p + "linear_attn.in_proj_qkv.weight"] = (2 * k_total + v_total, hidden)
+            shapes[p + "linear_attn.in_proj_z.weight"] = (v_total, hidden)
+            shapes[p + "linear_attn.in_proj_b.weight"] = (v_heads, hidden)
+            shapes[p + "linear_attn.in_proj_a.weight"] = (v_heads, hidden)
+            shapes[p + "linear_attn.conv1d.weight"] = (2 * k_total + v_total, 1, c["linear_conv_kernel_dim"])
+            shapes[p + "linear_attn.A_log"] = (v_heads,)
+            shapes[p + "linear_attn.dt_bias"] = (v_heads,)
+            shapes[p + "linear_attn.norm.weight"] = (c["linear_value_head_dim"],)
+            shapes[p + "linear_attn.out_proj.weight"] = (hidden, v_total)
+        shapes[p + "mlp.gate.weight"] = (experts, hidden)
+        shapes[p + "mlp.experts.gate_up_proj"] = (experts, 2 * inter, hidden)
+        shapes[p + "mlp.experts.down_proj"] = (experts, hidden, inter)
+        shapes[p + "mlp.shared_expert.gate_proj.weight"] = (shared, hidden)
+        shapes[p + "mlp.shared_expert.up_proj.weight"] = (shared, hidden)
+        shapes[p + "mlp.shared_expert.down_proj.weight"] = (hidden, shared)
+        shapes[p + "mlp.shared_expert_gate.weight"] = (1, hidden)
+    shapes[src + "hyper_connection_mixer.hc_norm.weight"] = (hc_dim,)
+    shapes[src + "hyper_connection_mixer.input_mix_weight_down.weight"] = (lr, hc_dim)
+    shapes[src + "hyper_connection_mixer.input_mix_weight_up.weight"] = (hc_dim, lr)
+    shapes["lm_head.weight"] = (c["vocab_size"], hidden)
+
+    ranges = {
+        "conv1d.weight": (-0.5, 0.5),
+        "A_log": (-1.0, 1.0),
+        "dt_bias": (-1.0, 1.0),
+        "linear_attn.norm.weight": (0.9, 1.1),
+        "ngram_embedding.weight": (-0.25, 0.25),
+    }
+    tensors, start = {k: ("i64", v) for k, v in i64_tensors.items()}, 0
+    for name, shape in shapes.items():
+        count = int(np.prod(shape))
+        low, high = next((r for suffix, r in ranges.items() if name.endswith(suffix)), (-0.1, 0.1))
+        values = splitmix64_uniform(start, count, low, high).reshape(shape)
+        is_one_plus_norm = (
+            (name.endswith("norm.weight") and not name.endswith("linear_attn.norm.weight"))
+            or name.endswith("norm_key.weight")
+            or name.endswith("norm_query.weight")
+            or name.endswith("norm_conv.weight")
+        )
+        if is_one_plus_norm:
+            values = np.round(values * 128) / np.float32(128)
+        elif name.endswith("experts.gate_up_proj") or name.endswith("experts.down_proj"):
+            values *= np.asarray([EXPERT_SIZES[e % len(EXPERT_SIZES)] for e in range(experts)], dtype=np.float32)[:, None, None]
+        elif name.endswith("mlp.gate.weight"):
+            values *= np.float32(ROUTER_SIZE)
+        elif name.endswith("index_qk_proj.weight"):
+            # Stronger indexer projections so block scores are well separated and avoid tie flips.
+            values *= np.float32(4.0)
+        start += count
+        tensors[name] = ("bf16", qwen_weights.f32_to_bf16(values.astype(np.float32)))
+    return tensors
+
+
 def write_hugging_face_folder(directory, config, tensors):
-    """Write config.json and model.safetensors, with bf16 tensors given as uint16 bits."""
+    """Write config.json and model.safetensors, supporting bf16, f32, f8e4m3, and i64 tensors."""
     os.makedirs(directory, exist_ok=True)
     with open(os.path.join(directory, "config.json"), "w") as out:
         json.dump(config, out, indent=2)
+    st_dtypes = {"bf16": "BF16", "f32": "F32", "f8e4m3": "F8_E4M3", "i64": "I64"}
     header, offset = {}, 0
     for name, (dtype, array) in tensors.items():
-        assert dtype == "bf16", f"{name}: {dtype}"
-        header[name] = {"dtype": "BF16", "shape": list(array.shape), "data_offsets": [offset, offset + array.nbytes]}
+        assert dtype in st_dtypes, f"{name}: {dtype}"
+        header[name] = {"dtype": st_dtypes[dtype], "shape": list(array.shape), "data_offsets": [offset, offset + array.nbytes]}
         offset += array.nbytes
     text = json.dumps(header).encode()
     text += b" " * (-len(text) % 8)
@@ -334,35 +517,39 @@ def main():
     parser.add_argument("output", help="the weight file to write")
     weight_format = parser.add_mutually_exclusive_group()
     weight_format.add_argument("--fp8", action="store_true", help="store the weight matrices as f8e4m3 codes")
+    weight_format.add_argument("--fp8-moe", action="store_true", help="store only MoE experts and PLE n-grams as f8e4m3, rest bf16")
     weight_format.add_argument("--q4", action="store_true", help="store the weight matrices as Q4_0 codes")
     parser.add_argument("--q6-lm-head", action="store_true", help="with --q4, store lm_head as 6-bit codes, not f8e4m3")
     parser.add_argument("--moe", action="store_true", help="write the tiny mixture-of-experts model")
     parser.add_argument("--qwen35", action="store_true", help="write the tiny model with the layers of Qwen3.6-35B-A3B")
+    parser.add_argument("--qwen4", action="store_true", help="write the tiny model with the layers of Qwen4-35B-A3B")
     parser.add_argument("--mtp", action="store_true", help="with --qwen35, add the MTP layer of Qwen3.6-35B-A3B")
-    parser.add_argument("--hugging-face", metavar="DIR", help="also write the MoE or Qwen3.5 model as a Hugging Face folder")
+    parser.add_argument("--hugging-face", metavar="DIR", help="also write the MoE, Qwen3.5 or Qwen4 model as a Hugging Face folder")
     parser.add_argument("--max-positions", type=int, help="the positions of the model, 64 if not given; the weights do not change")
     parser.add_argument("--vocab-size", type=int, help="the tokens of the dense model, 256 if not given, for a bigger tokenizer; other weights come out")
     args = parser.parse_args()
-    assert not (args.moe and args.qwen35), "give --moe or --qwen35, not both"
-    assert not ((args.moe or args.qwen35) and args.vocab_size), "--vocab-size is for the dense model"
+    assert sum(bool(x) for x in (args.moe, args.qwen35, args.qwen4)) <= 1, "give at most one of --moe, --qwen35, --qwen4"
+    assert not ((args.moe or args.qwen35 or args.qwen4) and args.vocab_size), "--vocab-size is for the dense model"
     assert not args.q6_lm_head or args.q4, "--q6-lm-head needs --q4"
     assert not args.mtp or args.qwen35, "--mtp needs --qwen35"
-    if args.moe or args.qwen35:
+    if args.moe or args.qwen35 or args.qwen4:
         if args.moe:
             hf_config, hf = MOE_CONFIG, tiny_moe_model()
-        else:
+        elif args.qwen35:
             hf_config, hf = (QWEN35_MTP_CONFIG if args.mtp else QWEN35_CONFIG), tiny_qwen35_model(args.mtp)
+        else:
+            hf_config, hf = QWEN4_CONFIG, tiny_qwen4_model()
         if args.hugging_face:
             write_hugging_face_folder(args.hugging_face, hf_config, hf)
         config, tensors = convert.convert_tensors(qwen_weights.config_from_json(hf_config), hf)
     else:
-        assert not args.hugging_face, "--hugging-face needs --moe or --qwen35"
+        assert not args.hugging_face, "--hugging-face needs --moe, --qwen35 or --qwen4"
         config = CONFIG if not args.vocab_size else dict(CONFIG, vocab_size=args.vocab_size)
         config, tensors = config, tiny_model(config)
     if args.max_positions:
         config = dict(config, max_positions=args.max_positions)
-    if args.fp8 or args.q4:
-        weight_format = "fp8" if args.fp8 else ("q4_0_q6" if args.q6_lm_head else "q4_0")
+    if args.fp8 or args.fp8_moe or args.q4:
+        weight_format = "fp8" if args.fp8 else ("fp8_moe" if args.fp8_moe else ("q4_0_q6" if args.q6_lm_head else "q4_0"))
         config, tensors = qwen_weights.quantize(config, tensors, weight_format)
     qwen_weights.write_weight_file(args.output, config, tensors)
     print(f"wrote {args.output}")

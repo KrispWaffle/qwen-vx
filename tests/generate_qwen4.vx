@@ -1,0 +1,20 @@
+// Generates tokens of the tiny Qwen4 MoE model (`make_tiny_model.py --qwen4`) on the GPU with
+// `src/main.vx`, and compares them with `scripts/reference.py`:
+// - BF16 weights (`--qwen4`)
+// - FP8 MoE + FP8 PLE weights (`--qwen4 --fp8-moe`, matching `Qwen/Qwen4-35B-A3B-FP8`)
+//
+// The 25-token prompt includes `eos_token_id` (255) to exercise PLE n-gram EOS window resets,
+// and runs past `indexer_budget` (16) to exercise QSA 4-token key compression, `nn_top_k_long`,
+// and sparse gated attention alongside Hyper-Connections and DeltaNet sigmoid output gating.
+//
+// RUN: python3 %S/../scripts/make_tiny_model.py --qwen4 %t-bf16.vxw > /dev/null
+// RUN: python3 %S/../scripts/reference.py %t-bf16.vxw --tokens 1,2,3,255,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24 --steps 8 > %t-bf16.reference
+// RUN: vxc %S/../src/main.vx --package qwen=%S/../src --host default --machine $VX_FLEET/$VX_MACHINE -- %t-bf16.vxw --tokens 1,2,3,255,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24 --steps 8 > %t-bf16.vx
+// RUN: python3 %S/../scripts/compare.py %t-bf16.reference %t-bf16.vx --tolerance 0.001 | FileCheck %s
+// RUN: python3 %S/../scripts/make_tiny_model.py --qwen4 --fp8-moe %t-fp8moe.vxw > /dev/null
+// RUN: python3 %S/../scripts/reference.py %t-fp8moe.vxw --tokens 1,2,3,255,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24 --steps 8 > %t-fp8moe.reference
+// RUN: vxc %S/../src/main.vx --package qwen=%S/../src --host default --machine $VX_FLEET/$VX_MACHINE -- %t-fp8moe.vxw --tokens 1,2,3,255,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24 --steps 8 > %t-fp8moe.vx
+// RUN: python3 %S/../scripts/compare.py %t-fp8moe.reference %t-fp8moe.vx --tolerance 0.001 | FileCheck %s --check-prefix=FP8MOE
+//
+// CHECK: 8 steps, same tokens, logits within 0.001
+// FP8MOE: 8 steps, same tokens, logits within 0.001

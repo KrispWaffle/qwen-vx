@@ -39,7 +39,7 @@ struct DeltaNetScratch {
   o : Tensor<f32, [?, ?], Memory::HBM>,
 }
 
-pub fn deltanet_scratch(k_heads : i32, v_heads : i32) -> DeltaNetScratch {
+pub fn deltanet_scratch(k_heads: i32, v_heads: i32) -> DeltaNetScratch {
   return DeltaNetScratch {
     q : transfer(Tensor<f32>([k_heads, 128]), Memory::HBM),
     k : transfer(Tensor<f32>([k_heads, 128]), Memory::HBM),
@@ -51,7 +51,7 @@ pub fn deltanet_scratch(k_heads : i32, v_heads : i32) -> DeltaNetScratch {
 }
 
 /// A tensor of zeros in GPU memory.
-fn dn_zeros(a : i32, b : i32, c : i32) -> Tensor<f32, [?, ?, ?], Memory::HBM> {
+fn dn_zeros(a: i32, b: i32, c: i32) -> Tensor<f32, [?, ?, ?], Memory::HBM> {
   let mut x = Tensor<f32>([a, b, c]);
   for i in 0..a {
     for j in 0..b {
@@ -64,11 +64,11 @@ fn dn_zeros(a : i32, b : i32, c : i32) -> Tensor<f32, [?, ?, ?], Memory::HBM> {
 }
 
 /// The state of one layer at the start: zero.
-pub fn deltanet_conv_state(k_heads : i32, v_heads : i32) -> Tensor<f32, [?, ?, ?], Memory::HBM> {
+pub fn deltanet_conv_state(k_heads: i32, v_heads: i32) -> Tensor<f32, [?, ?, ?], Memory::HBM> {
   return dn_zeros(2 * k_heads + v_heads, 128, 3);
 }
 
-pub fn deltanet_state(v_heads : i32) -> Tensor<f32, [?, ?, ?], Memory::HBM> {
+pub fn deltanet_state(v_heads: i32) -> Tensor<f32, [?, ?, ?], Memory::HBM> {
   return dn_zeros(v_heads, 128, 128);
 }
 
@@ -76,7 +76,67 @@ pub fn deltanet_state(v_heads : i32) -> Tensor<f32, [?, ?, ?], Memory::HBM> {
 /// (the output of `linear_in`). z starts at `z_at` of `proj`, b at `b_at` and a at `a_at`. `conv` has
 /// 4 taps for each of the (2 k_heads + v_heads) x 128 channels, channel c at 4 c, oldest tap
 /// first. `neg_a` and `dt_bias` have v_heads values, and `norm` 128.
-pub fn deltanet_step(y : &mut Tensor<f32, [?], Memory::HBM>, conv_state : &mut Tensor<f32, [?, ?, ?], Memory::HBM>, state : &mut Tensor<f32, [?, ?, ?], Memory::HBM>, t : &mut DeltaNetScratch, proj : &Tensor<f32, [?], Memory::HBM>, conv : &Tensor<f32, [?], Memory::HBM>, neg_a : &Tensor<f32, [?], Memory::HBM>, dt_bias : &Tensor<f32, [?], Memory::HBM>, norm : &Tensor<f32, [?], Memory::HBM>, z_at : i32, b_at : i32, a_at : i32, k_heads : i32, v_heads : i32, eps : f32) -> void {
+pub fn deltanet_step(
+  y: &mut Tensor<f32, [?], Memory::HBM>,
+  conv_state: &mut Tensor<f32, [?, ?, ?], Memory::HBM>,
+  state: &mut Tensor<f32, [?, ?, ?], Memory::HBM>,
+  t: &mut DeltaNetScratch,
+  proj: &Tensor<f32, [?], Memory::HBM>,
+  conv: &Tensor<f32, [?], Memory::HBM>,
+  neg_a: &Tensor<f32, [?], Memory::HBM>,
+  dt_bias: &Tensor<f32, [?], Memory::HBM>,
+  norm: &Tensor<f32, [?], Memory::HBM>,
+  z_at: i32,
+  b_at: i32,
+  a_at: i32,
+  k_heads: i32,
+  v_heads: i32,
+  eps: f32
+) -> void {
+  deltanet_step_gated(y, conv_state, state, t, proj, conv, neg_a, dt_bias, norm, z_at, b_at, a_at, k_heads, v_heads, eps, false);
+  return;
+}
+
+/// As `deltanet_step`, with sigmoid output gate (used by Qwen4 MoE).
+pub fn deltanet_step_sigmoid(
+  y: &mut Tensor<f32, [?], Memory::HBM>,
+  conv_state: &mut Tensor<f32, [?, ?, ?], Memory::HBM>,
+  state: &mut Tensor<f32, [?, ?, ?], Memory::HBM>,
+  t: &mut DeltaNetScratch,
+  proj: &Tensor<f32, [?], Memory::HBM>,
+  conv: &Tensor<f32, [?], Memory::HBM>,
+  neg_a: &Tensor<f32, [?], Memory::HBM>,
+  dt_bias: &Tensor<f32, [?], Memory::HBM>,
+  norm: &Tensor<f32, [?], Memory::HBM>,
+  z_at: i32,
+  b_at: i32,
+  a_at: i32,
+  k_heads: i32,
+  v_heads: i32,
+  eps: f32
+) -> void {
+  deltanet_step_gated(y, conv_state, state, t, proj, conv, neg_a, dt_bias, norm, z_at, b_at, a_at, k_heads, v_heads, eps, true);
+  return;
+}
+
+fn deltanet_step_gated(
+  y: &mut Tensor<f32, [?], Memory::HBM>,
+  conv_state: &mut Tensor<f32, [?, ?, ?], Memory::HBM>,
+  state: &mut Tensor<f32, [?, ?, ?], Memory::HBM>,
+  t: &mut DeltaNetScratch,
+  proj: &Tensor<f32, [?], Memory::HBM>,
+  conv: &Tensor<f32, [?], Memory::HBM>,
+  neg_a: &Tensor<f32, [?], Memory::HBM>,
+  dt_bias: &Tensor<f32, [?], Memory::HBM>,
+  norm: &Tensor<f32, [?], Memory::HBM>,
+  z_at: i32,
+  b_at: i32,
+  a_at: i32,
+  k_heads: i32,
+  v_heads: i32,
+  eps: f32,
+  use_sigmoid: bool
+) -> void {
   let channels = (2 * k_heads + v_heads) * 128;
   assert(k_heads > 0 && v_heads % k_heads == 0 && v_heads <= 64, "deltanet_step: v_heads must be a multiple of k_heads, and at most 64");
   assert(conv_state.extent(0) == 2 * k_heads + v_heads && conv_state.extent(1) == 128 && conv_state.extent(2) == 3, "deltanet_step: conv_state must be [2 k_heads + v_heads, 128, 3]");
@@ -87,14 +147,27 @@ pub fn deltanet_step(y : &mut Tensor<f32, [?], Memory::HBM>, conv_state : &mut T
   deltanet_conv(&mut t.q, &mut t.k, &mut t.v, conv_state, proj, conv, k_heads, v_heads);
   deltanet_gates(&mut t.beta, &mut t.decay, proj, neg_a, dt_bias, b_at, a_at, v_heads);
   deltanet_recur(&mut t.o, state, &t.q, &t.k, &t.v, &t.beta, &t.decay, v_heads / k_heads, v_heads);
-  deltanet_gated_norm(y, &t.o, proj, norm, z_at, v_heads, eps);
+  if use_sigmoid {
+    deltanet_gated_norm_sigmoid(y, &t.o, proj, norm, z_at, v_heads, eps);
+  } else {
+    deltanet_gated_norm(y, &t.o, proj, norm, z_at, v_heads, eps);
+  }
   return;
 }
 
 /// The convolution and the SiLU of q, k and v, and the L2 norms of q and k. Block h does the 128
 /// channels of one head: heads 0 to k_heads - 1 of q, then those of k, then those of v. The channels
 /// of `proj` are in the same order, so channel i of block h is h * 128 + i.
-fn deltanet_conv(qn : &mut Tensor<f32, [?, ?], Memory::HBM>, kn : &mut Tensor<f32, [?, ?], Memory::HBM>, vv : &mut Tensor<f32, [?, ?], Memory::HBM>, conv_state : &mut Tensor<f32, [?, ?, ?], Memory::HBM>, proj : &Tensor<f32, [?], Memory::HBM>, conv : &Tensor<f32, [?], Memory::HBM>, k_heads : i32, v_heads : i32) -> void {
+fn deltanet_conv(
+  qn: &mut Tensor<f32, [?, ?], Memory::HBM>,
+  kn: &mut Tensor<f32, [?, ?], Memory::HBM>,
+  vv: &mut Tensor<f32, [?, ?], Memory::HBM>,
+  conv_state: &mut Tensor<f32, [?, ?, ?], Memory::HBM>,
+  proj: &Tensor<f32, [?], Memory::HBM>,
+  conv: &Tensor<f32, [?], Memory::HBM>,
+  k_heads: i32,
+  v_heads: i32
+) -> void {
   spawn on(Topology::Device) {
     for h in 0..2 * k_heads + v_heads across blocks {
       let mut y = unsafe { Tensor<f32, [128], Memory::SMEM>::uninit() };
@@ -131,7 +204,16 @@ fn deltanet_conv(qn : &mut Tensor<f32, [?, ?], Memory::HBM>, kn : &mut Tensor<f3
 
 /// beta = sigmoid(b) and the decay exp(neg_a softplus(a + dt_bias)) of each head of v. softplus(x)
 /// is x above 20, as in torch.
-fn deltanet_gates(beta : &mut Tensor<f32, [?], Memory::HBM>, decay : &mut Tensor<f32, [?], Memory::HBM>, proj : &Tensor<f32, [?], Memory::HBM>, neg_a : &Tensor<f32, [?], Memory::HBM>, dt_bias : &Tensor<f32, [?], Memory::HBM>, b_at : i32, a_at : i32, v_heads : i32) -> void {
+fn deltanet_gates(
+  beta: &mut Tensor<f32, [?], Memory::HBM>,
+  decay: &mut Tensor<f32, [?], Memory::HBM>,
+  proj: &Tensor<f32, [?], Memory::HBM>,
+  neg_a: &Tensor<f32, [?], Memory::HBM>,
+  dt_bias: &Tensor<f32, [?], Memory::HBM>,
+  b_at: i32,
+  a_at: i32,
+  v_heads: i32
+) -> void {
   spawn on(Topology::Device) {
     for blk in 0..1 across blocks {
       for j in 0..64 across lanes {
@@ -155,7 +237,17 @@ fn deltanet_gates(beta : &mut Tensor<f32, [?], Memory::HBM>, decay : &mut Tensor
 /// group for values vq * 32 to vq * 32 + 31 of v. Lane l owns values 4 l to 4 l + 3 of k. For each
 /// value of v, the lanes add up k . S, then each lane updates its 4 values of S and the lanes add up
 /// q . S. Lane m keeps the output of value m.
-fn deltanet_recur(o : &mut Tensor<f32, [?, ?], Memory::HBM>, state : &mut Tensor<f32, [?, ?, ?], Memory::HBM>, qn : &Tensor<f32, [?, ?], Memory::HBM>, kn : &Tensor<f32, [?, ?], Memory::HBM>, vv : &Tensor<f32, [?, ?], Memory::HBM>, beta : &Tensor<f32, [?], Memory::HBM>, decay : &Tensor<f32, [?], Memory::HBM>, group : i32, v_heads : i32) -> void {
+fn deltanet_recur(
+  o: &mut Tensor<f32, [?, ?], Memory::HBM>,
+  state: &mut Tensor<f32, [?, ?, ?], Memory::HBM>,
+  qn: &Tensor<f32, [?, ?], Memory::HBM>,
+  kn: &Tensor<f32, [?, ?], Memory::HBM>,
+  vv: &Tensor<f32, [?, ?], Memory::HBM>,
+  beta: &Tensor<f32, [?], Memory::HBM>,
+  decay: &Tensor<f32, [?], Memory::HBM>,
+  group: i32,
+  v_heads: i32
+) -> void {
   spawn on(Topology::Device) {
     for h in 0..v_heads across blocks {
       for vq in 0..4 across blocks {
@@ -205,7 +297,15 @@ fn deltanet_recur(o : &mut Tensor<f32, [?, ?], Memory::HBM>, state : &mut Tensor
 }
 
 /// y = rms_norm(o) * norm * silu(z), for each head of v. Block h does one head.
-fn deltanet_gated_norm(y : &mut Tensor<f32, [?], Memory::HBM>, o : &Tensor<f32, [?, ?], Memory::HBM>, proj : &Tensor<f32, [?], Memory::HBM>, norm : &Tensor<f32, [?], Memory::HBM>, z_at : i32, v_heads : i32, eps : f32) -> void {
+fn deltanet_gated_norm(
+  y: &mut Tensor<f32, [?], Memory::HBM>,
+  o: &Tensor<f32, [?, ?], Memory::HBM>,
+  proj: &Tensor<f32, [?], Memory::HBM>,
+  norm: &Tensor<f32, [?], Memory::HBM>,
+  z_at: i32,
+  v_heads: i32,
+  eps: f32
+) -> void {
   spawn on(Topology::Device) {
     for h in 0..v_heads across blocks {
       let mut part = unsafe { Tensor<f32, [128], Memory::SMEM>::uninit() };
@@ -218,6 +318,34 @@ fn deltanet_gated_norm(y : &mut Tensor<f32, [?], Memory::HBM>, o : &Tensor<f32, 
       for i in 0..128 across lanes {
         let z = proj[z_at + h * 128 + i];
         y[h * 128 + i] = o[h][i] * inv * norm[i] * (z / (1.0 + (0.0 - z).fast_exp()));
+      }
+    }
+  }
+  return;
+}
+
+/// y = rms_norm(o) * norm * sigmoid(z), for each head of v (Qwen4). Block h does one head.
+fn deltanet_gated_norm_sigmoid(
+  y: &mut Tensor<f32, [?], Memory::HBM>,
+  o: &Tensor<f32, [?, ?], Memory::HBM>,
+  proj: &Tensor<f32, [?], Memory::HBM>,
+  norm: &Tensor<f32, [?], Memory::HBM>,
+  z_at: i32,
+  v_heads: i32,
+  eps: f32
+) -> void {
+  spawn on(Topology::Device) {
+    for h in 0..v_heads across blocks {
+      let mut part = unsafe { Tensor<f32, [128], Memory::SMEM>::uninit() };
+      for i in 0..128 across lanes {
+        let a = o[h][i];
+        part[i] = a * a;
+      }
+      let ss = lanes::sum(&part, 128);
+      let inv = 1.0 / (ss / 128.0 + eps).sqrt();
+      for i in 0..128 across lanes {
+        let z = proj[z_at + h * 128 + i];
+        y[h * 128 + i] = o[h][i] * inv * norm[i] / (1.0 + (0.0 - z).fast_exp());
       }
     }
   }

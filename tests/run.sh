@@ -33,6 +33,7 @@ fleet=$toolchain/fleet
 # A vxc that a Vx checkout built has no fleet/ beside it.
 [ -d "$fleet" ] || fleet=$HOME/.vx/current/fleet
 export VX_FLEET=${VX_FLEET:-$fleet}
+export VX_MACHINE=${VX_MACHINE:-m4-uma.vx}
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 # The RUN lines call FileCheck. The Python port has the same options, under another name.
@@ -44,7 +45,7 @@ fi
 for tool in vxc FileCheck python3; do
   command -v "$tool" > /dev/null || { echo "run.sh: $tool is not on PATH"; exit 2; }
 done
-[ -f "$VX_FLEET/m4-uma.vx" ] || { echo "run.sh: no $VX_FLEET/m4-uma.vx. Set VX_HOME or VX_FLEET"; exit 2; }
+[ -f "$VX_FLEET/$VX_MACHINE" ] || { echo "run.sh: no $VX_FLEET/$VX_MACHINE. Set VX_HOME, VX_FLEET or VX_MACHINE"; exit 2; }
 failed=0
 if [ $# -eq 0 ]; then
   set -- tests/*.vx
@@ -64,6 +65,7 @@ for test in "$@"; do
     cmd=${line//%s/$test}
     cmd=${cmd//%S/$(dirname "$test")}
     cmd=${cmd//%t/$tmp/$(basename "$test" .vx)}
+    cmd=${cmd//m4-uma.vx/$VX_MACHINE}
     if bash -o pipefail -c "$cmd" > "$tmp/output" 2>&1; then
       echo "PASS $test, RUN line $n"
     else

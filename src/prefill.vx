@@ -29,6 +29,7 @@ import std::nn;
 import std::vec;
 import qwen::weights;
 import qwen::model;
+import qwen::simd;
 
 /// The most tokens of a chunk, unless the caller gives another number. A multiple of 16. A bigger
 /// chunk gives each expert more tokens, so each expert reads its weights fewer times and its tiles
@@ -81,14 +82,14 @@ struct Prefill {
 
 /// The positions of the experts of a chunk: one for each of its chunk * k choices, and up to 15 of
 /// padding for each expert. A multiple of 16.
-pkg fn expert_positions(c : &Config, chunk : i32) -> i32 {
+pkg fn expert_positions(c: &Config, chunk: i32) -> i32 {
   let k = i32::max(c.experts_per_token, 1);
   let experts = i32::max(c.num_experts, 1);
   return (chunk * k + experts * 31 + 31) / 32 * 32;
 }
 
 /// The tensors for chunks of up to `chunk` tokens, at up to `max_seq` positions.
-pkg fn new_prefill(c : &Config, max_seq : i32, chunk : i32) -> Prefill {
+pkg fn new_prefill(c: &Config, max_seq: i32, chunk: i32) -> Prefill {
   assert(chunk > 0 && chunk % 16 == 0, "new_prefill: the chunk must be a multiple of 16");
   let qkv_rows = (c.num_q_heads + 2 * c.num_kv_heads) * c.head_dim;
   let moe = c.num_experts > 0;
@@ -149,7 +150,20 @@ pkg fn new_prefill(c : &Config, max_seq : i32, chunk : i32) -> Prefill {
 // instead. `cols` must be a multiple of 32.
 
 /// The product of a bf16 matrix.
-pkg fn pf_mm_bf16(y : &mut Tensor<f32, [?, ?], Memory::HBM>, w : &Tensor<bf16, [?], Memory::HBM>, x : &Tensor<f32, [?, ?], Memory::HBM>, list : &Tensor<i32, [?], Memory::HBM>, bases : &Tensor<i32, [?], Memory::HBM>, stride : i32, bias : &Tensor<bf16, [?], Memory::HBM>, use_bias : bool, add : bool, rows : i32, cols : i32, tiles : i32) -> void {
+pkg fn pf_mm_bf16(
+  y: &mut Tensor<f32, [?, ?], Memory::HBM>,
+  w: &Tensor<bf16, [?], Memory::HBM>,
+  x: &Tensor<f32, [?, ?], Memory::HBM>,
+  list: &Tensor<i32, [?], Memory::HBM>,
+  bases: &Tensor<i32, [?], Memory::HBM>,
+  stride: i32,
+  bias: &Tensor<bf16, [?], Memory::HBM>,
+  use_bias: bool,
+  add: bool,
+  rows: i32,
+  cols: i32,
+  tiles: i32
+) -> void {
   assert(cols % 32 == 0 && tiles > 0 && list.len() >= tiles * 16 && bases.len() >= tiles, "pf_mm_bf16: cols must be a multiple of 32, and list and bases need the tiles");
   let groups = cols / 32;
   spawn on(Topology::Device) {
@@ -227,7 +241,21 @@ pkg fn pf_mm_bf16(y : &mut Tensor<f32, [?, ?], Memory::HBM>, w : &Tensor<bf16, [
 
 /// The product of an fp8 matrix, in the format of `nn_matvec_fp8`: each code decodes through a
 /// table of 256 values in shared memory, times the scale of its block of 128 x 128.
-fn pf_mm_fp8(y : &mut Tensor<f32, [?, ?], Memory::HBM>, w : &Tensor<u32, [?], Memory::HBM>, scales : &Tensor<f32, [?], Memory::HBM>, x : &Tensor<f32, [?, ?], Memory::HBM>, list : &Tensor<i32, [?], Memory::HBM>, bases : &Tensor<i32, [?], Memory::HBM>, stride : i32, bias : &Tensor<bf16, [?], Memory::HBM>, use_bias : bool, add : bool, rows : i32, cols : i32, tiles : i32) -> void {
+fn pf_mm_fp8(
+  y: &mut Tensor<f32, [?, ?], Memory::HBM>,
+  w: &Tensor<u32, [?], Memory::HBM>,
+  scales: &Tensor<f32, [?], Memory::HBM>,
+  x: &Tensor<f32, [?, ?], Memory::HBM>,
+  list: &Tensor<i32, [?], Memory::HBM>,
+  bases: &Tensor<i32, [?], Memory::HBM>,
+  stride: i32,
+  bias: &Tensor<bf16, [?], Memory::HBM>,
+  use_bias: bool,
+  add: bool,
+  rows: i32,
+  cols: i32,
+  tiles: i32
+) -> void {
   assert(cols % 128 == 0 && tiles > 0 && list.len() >= tiles * 16 && bases.len() >= tiles, "pf_mm_fp8: cols must be a multiple of 128, and list and bases need the tiles");
   let groups = cols / 32;
   let words = cols / 4;
@@ -327,7 +355,18 @@ fn pf_mm_fp8(y : &mut Tensor<f32, [?, ?], Memory::HBM>, w : &Tensor<u32, [?], Me
 /// the simdgroup matrices of the subgroups, with no tile in shared memory. A weight is (code - 8)
 /// times its scale, rounded to f16. The inputs stay f32: with f16 inputs, the logits of the tiny
 /// model of experts moved 20 times as much, for 2% less time.
-fn pf_mm_q4_set(y : &mut Tensor<f32, [?, ?], Memory::HBM>, w : &Tensor<u32, [?], Memory::HBM>, scales : &Tensor<f16, [?], Memory::HBM>, x : &Tensor<f32, [?, ?], Memory::HBM>, list : &Tensor<i32, [?], Memory::HBM>, bases : &Tensor<i32, [?], Memory::HBM>, stride : i32, rows : i32, cols : i32, tiles : i32) -> void {
+fn pf_mm_q4_set(
+  y: &mut Tensor<f32, [?, ?], Memory::HBM>,
+  w: &Tensor<u32, [?], Memory::HBM>,
+  scales: &Tensor<f16, [?], Memory::HBM>,
+  x: &Tensor<f32, [?, ?], Memory::HBM>,
+  list: &Tensor<i32, [?], Memory::HBM>,
+  bases: &Tensor<i32, [?], Memory::HBM>,
+  stride: i32,
+  rows: i32,
+  cols: i32,
+  tiles: i32
+) -> void {
   // A block takes 32 tokens: two tiles of 16, which must have the same base.
   let pairs = (tiles + 1) / 2;
   assert(cols % 32 == 0 && tiles > 0 && list.len() >= pairs * 32 && bases.len() >= 2 * pairs - 1, "pf_mm_q4_set: cols must be a multiple of 32, and list and bases need the tiles of 32 tokens");
@@ -339,9 +378,15 @@ fn pf_mm_q4_set(y : &mut Tensor<f32, [?, ?], Memory::HBM>, w : &Tensor<u32, [?],
         // sw[sg]: columns (sg % 2) * 16 to + 15 of rows (sg / 2) * 32 to + 31 of the block, as
         // [column][row]. sx[sg]: tokens (sg / 2) * 16 to + 15 of the block, columns (sg % 2) * 16 to
         // + 15. Subgroup sg makes tokens (sg / 2) * 16 to + 15 and rows (sg % 2) * 32 to + 31.
-        let mut sw = unsafe { Tensor<f16, [4, 16, 32], Memory::SMEM>::uninit() };
-        let mut sx = unsafe { Tensor<f16, [4, 16, 16], Memory::SMEM>::uninit() };
-        let mut acc = unsafe { Tensor<f32, [4, 16, 32], Memory::SMEM>::uninit() };
+        let mut sw = unsafe {
+          Tensor<f16, [4, 16, 32], Memory::SMEM>::uninit()
+        };
+        let mut sx = unsafe {
+          Tensor<f16, [4, 16, 16], Memory::SMEM>::uninit()
+        };
+        let mut acc = unsafe {
+          Tensor<f32, [4, 16, 32], Memory::SMEM>::uninit()
+        };
         for sg in 0..4 across subgroups {
           lanes::fill(&mut acc[sg], 0.0);
         }
@@ -398,1207 +443,25 @@ fn pf_mm_q4_set(y : &mut Tensor<f32, [?, ?], Memory::HBM>, w : &Tensor<u32, [?],
   return;
 }
 
-/// pf_mm_q4_set as one threadgroup `mlir!` block, after llama.cpp's kernel_mul_mm_id: blocks of 64
-/// rows x 32 tokens, one [32 columns][64 rows] tile of weights and one [32 tokens][32 columns] tile
-/// of inputs in shared memory, two lanes for each row of weights and four for each token. Each step
-/// loads and decodes into registers before the barrier, the sums stay in simdgroup matrices through
-/// the loop over K, the loads are vector loads, and the multiplies of a step are unrolled, with
-/// `vx.subgroup_schedule_barrier` between the loads and the multiplies, as llama.cpp's
-/// `simdgroup_barrier(mem_flags::mem_none)`. Rows must be a multiple of 64. A tile with the base -1
-/// skips the loop over K and gets zeros. The tokens of a tile come before its padding, so a SIMD
-/// group skips the multiplies of each of its two rows of 8 tokens whose first token is padding (-1
-/// in `list`): the multiplies of an expert go by 8 tokens, not 32.
-///
-/// The design is that of llama.cpp (ggml/src/ggml-metal/kernels/mul_mm.metal), MIT License,
-/// Copyright (c) 2023-2026 The ggml authors.
-///
-/// scripts/mlir_kernels/expert_product.py writes this function: change that script, not the MLIR.
-fn pf_mm_q4_mlir(y : &mut Tensor<f32, [?, ?], Memory::HBM>, w : &Tensor<u32, [?], Memory::HBM>, scales : &Tensor<f16, [?], Memory::HBM>, x : &Tensor<f32, [?, ?], Memory::HBM>, list : &Tensor<i32, [?], Memory::HBM>, bases : &Tensor<i32, [?], Memory::HBM>, stride : i32, rows : i32, cols : i32, tiles : i32) -> void {
-  spawn on(Topology::Device) {
-    for rb in 0..rows / 64 across blocks {
-      for tb in 0..(tiles + 1) / 2 across blocks {
-        let mut sw = unsafe { Tensor<f16, [2048], Memory::SMEM>::uninit() };
-        let mut sx = unsafe { Tensor<f16, [1024], Memory::SMEM>::uninit() };
-        let _d = unsafe { mlir!( threads : 128, inputs : (%sw = &mut sw : memref<2048xf16, 3>, %sx = &mut sx : memref<1024xf16, 3>, %y = y : memref<?x?xf32>, %w = w : memref<?xi32>, %sc = scales : memref<?xf16>, %x = x : memref<?x?xf32>, %list = list : memref<?xi32>, %bases = bases : memref<?xi32>, %stride = stride : i32, %cols = cols : i32, %rb = rb : i32, %tb = tb : i32), returns : i32, dialects : ["arith", "memref", "scf", "gpu", "vector", "vx"], ensures : [writes_only(sw), writes_only(sx), reads_only(w), reads_only(scales), reads_only(x), reads_only(list), reads_only(bases), writes_only(y[tb * 32..tb * 32 + 32][rb * 64..rb * 64 + 64])]) {
-          %k0 = arith.constant 0 : index
-          %k1 = arith.constant 1 : index
-          %k2 = arith.constant 2 : index
-          %k4 = arith.constant 4 : index
-          %k8 = arith.constant 8 : index
-          %k16 = arith.constant 16 : index
-          %k24 = arith.constant 24 : index
-          %k32 = arith.constant 32 : index
-          %k64 = arith.constant 64 : index
-          %k128 = arith.constant 128 : index
-          %k192 = arith.constant 192 : index
-          %k256 = arith.constant 256 : index
-          %k264 = arith.constant 264 : index
-          %k272 = arith.constant 272 : index
-          %k280 = arith.constant 280 : index
-          %k320 = arith.constant 320 : index
-          %k384 = arith.constant 384 : index
-          %k448 = arith.constant 448 : index
-          %k512 = arith.constant 512 : index
-          %k520 = arith.constant 520 : index
-          %k528 = arith.constant 528 : index
-          %k536 = arith.constant 536 : index
-          %k576 = arith.constant 576 : index
-          %k640 = arith.constant 640 : index
-          %k704 = arith.constant 704 : index
-          %k768 = arith.constant 768 : index
-          %k832 = arith.constant 832 : index
-          %k896 = arith.constant 896 : index
-          %k960 = arith.constant 960 : index
-          %k1024 = arith.constant 1024 : index
-          %k1032 = arith.constant 1032 : index
-          %k1040 = arith.constant 1040 : index
-          %k1048 = arith.constant 1048 : index
-          %k1536 = arith.constant 1536 : index
-          %k1544 = arith.constant 1544 : index
-          %k1552 = arith.constant 1552 : index
-          %k1560 = arith.constant 1560 : index
-          %tid = gpu.thread_id x
-          %sg = arith.divui %tid, %k32 : index
-          %l = arith.remui %tid, %k32 : index
-          %th = arith.divui %sg, %k2 : index
-          %rh = arith.remui %sg, %k2 : index
-          %rbi = arith.index_cast %rb : i32 to index
-          %tbi = arith.index_cast %tb : i32 to index
-          %stridei = arith.index_cast %stride : i32 to index
-          %colsi = arith.index_cast %cols : i32 to index
-          %G = arith.divui %colsi, %k32 : index
-          %WPR = arith.divui %colsi, %k8 : index
-          %tbb = arith.muli %tbi, %k2 : index
-          %base32 = memref.load %bases[%tbb] : memref<?xi32>
-          %zi = arith.constant 0 : i32
-          %bok = arith.cmpi sge, %base32, %zi : i32
-          %basec = arith.maxsi %base32, %zi : i32
-          %base = arith.index_cast %basec : i32 to index
-          %Gl = arith.select %bok, %G, %k0 : index
-          %sg16 = arith.muli %sg, %k16 : index
-          %l2 = arith.divui %l, %k2 : index
-          %kh = arith.remui %l, %k2 : index
-          %rl = arith.addi %sg16, %l2 : index
-          %rb64 = arith.muli %rbi, %k64 : index
-          %r = arith.addi %rb64, %rl : index
-          %bs = arith.muli %base, %stridei : index
-          %row = arith.addi %bs, %r : index
-          %rw = arith.muli %row, %WPR : index
-          %kh2 = arith.muli %kh, %k2 : index
-          %wbase = arith.addi %rw, %kh2 : index
-          %sbase = arith.muli %row, %G : index
-          %kh1024 = arith.muli %kh, %k1024 : index
-          %swd = arith.addi %kh1024, %rl : index
-          %sg8 = arith.muli %sg, %k8 : index
-          %l4 = arith.divui %l, %k4 : index
-          %lm4 = arith.remui %l, %k4 : index
-          %tl = arith.addi %sg8, %l4 : index
-          %cl = arith.muli %lm4, %k8 : index
-          %tb32 = arith.muli %tbi, %k32 : index
-          %li = arith.addi %tb32, %tl : index
-          %from32 = memref.load %list[%li] : memref<?xi32>
-          %live = arith.cmpi sge, %from32, %zi : i32
-          %fromc = arith.maxsi %from32, %zi : i32
-          %from = arith.index_cast %fromc : i32 to index
-          %tl32 = arith.muli %tl, %k32 : index
-          %sxd = arith.addi %tl32, %cl : index
-          %sxd4 = arith.addi %sxd, %k4 : index
-          %shl = arith.constant dense<[0, 4, 8, 12]> : vector<4xi32>
-          %shh = arith.constant dense<[16, 20, 24, 28]> : vector<4xi32>
-          %m15 = arith.constant dense<15> : vector<4xi32>
-          %vz = arith.constant dense<0.0> : vector<4xf32>
-          %m8 = arith.constant -8.0 : f16
-          %zf = arith.constant 0.0 : f32
-          %z = gpu.subgroup_mma_constant_matrix %zf : !gpu.mma_matrix<8x8xf32, "COp">
-          %th512 = arith.muli %th, %k512 : index
-          %th16 = arith.muli %th, %k16 : index
-          %rh32 = arith.muli %rh, %k32 : index
-          %tf0 = arith.addi %tb32, %th16 : index
-          %tf1 = arith.addi %tf0, %k8 : index
-          %from_t0 = memref.load %list[%tf0] : memref<?xi32>
-          %busy0 = arith.cmpi sge, %from_t0, %zi : i32
-          %from_t1 = memref.load %list[%tf1] : memref<?xi32>
-          %busy1 = arith.cmpi sge, %from_t1, %zi : i32
-          %res:8 = scf.for %g = %k0 to %Gl step %k1 iter_args(%a0 = %z, %a1 = %z, %a2 = %z, %a3 = %z, %a4 = %z, %a5 = %z, %a6 = %z, %a7 = %z) -> (!gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">) {
-            %g4 = arith.muli %g, %k4 : index
-            %wa = arith.addi %wbase, %g4 : index
-            %q = vector.load %w[%wa] {alignment = 8} : memref<?xi32>, vector<2xi32>
-            %sa = arith.addi %sbase, %g : index
-            %s = memref.load %sc[%sa] : memref<?xf16>
-            %m = arith.mulf %s, %m8 : f16
-            %sv = vector.broadcast %s : f16 to vector<4xf16>
-            %mv = vector.broadcast %m : f16 to vector<4xf16>
-            %q0 = vector.extract %q[0] : i32 from vector<2xi32>
-            %qb0 = vector.broadcast %q0 : i32 to vector<4xi32>
-            %s00 = arith.shrui %qb0, %shl : vector<4xi32>
-            %n00 = arith.andi %s00, %m15 : vector<4xi32>
-            %f00 = arith.uitofp %n00 : vector<4xi32> to vector<4xf16>
-            %d00 = vector.fma %f00, %sv, %mv : vector<4xf16>
-            %s01 = arith.shrui %qb0, %shh : vector<4xi32>
-            %n01 = arith.andi %s01, %m15 : vector<4xi32>
-            %f01 = arith.uitofp %n01 : vector<4xi32> to vector<4xf16>
-            %d01 = vector.fma %f01, %sv, %mv : vector<4xf16>
-            %q1 = vector.extract %q[1] : i32 from vector<2xi32>
-            %qb1 = vector.broadcast %q1 : i32 to vector<4xi32>
-            %s10 = arith.shrui %qb1, %shl : vector<4xi32>
-            %n10 = arith.andi %s10, %m15 : vector<4xi32>
-            %f10 = arith.uitofp %n10 : vector<4xi32> to vector<4xf16>
-            %d10 = vector.fma %f10, %sv, %mv : vector<4xf16>
-            %s11 = arith.shrui %qb1, %shh : vector<4xi32>
-            %n11 = arith.andi %s11, %m15 : vector<4xi32>
-            %f11 = arith.uitofp %n11 : vector<4xi32> to vector<4xf16>
-            %d11 = vector.fma %f11, %sv, %mv : vector<4xf16>
-            %g32 = arith.muli %g, %k32 : index
-            %xc = arith.addi %g32, %cl : index
-            %xc4 = arith.addi %xc, %k4 : index
-            %x0r = vector.load %x[%from, %xc] {alignment = 16} : memref<?x?xf32>, vector<4xf32>
-            %x1r = vector.load %x[%from, %xc4] {alignment = 16} : memref<?x?xf32>, vector<4xf32>
-            %x0 = arith.select %live, %x0r, %vz : vector<4xf32>
-            %x1 = arith.select %live, %x1r, %vz : vector<4xf32>
-            %h0 = arith.truncf %x0 : vector<4xf32> to vector<4xf16>
-            %h1 = arith.truncf %x1 : vector<4xf32> to vector<4xf16>
-            gpu.barrier
-            %e0 = vector.extract %d00[0] : f16 from vector<4xf16>
-            memref.store %e0, %sw[%swd] : memref<2048xf16, 3>
-            %e1 = vector.extract %d00[1] : f16 from vector<4xf16>
-            %o1 = arith.addi %swd, %k64 : index
-            memref.store %e1, %sw[%o1] : memref<2048xf16, 3>
-            %e2 = vector.extract %d00[2] : f16 from vector<4xf16>
-            %o2 = arith.addi %swd, %k128 : index
-            memref.store %e2, %sw[%o2] : memref<2048xf16, 3>
-            %e3 = vector.extract %d00[3] : f16 from vector<4xf16>
-            %o3 = arith.addi %swd, %k192 : index
-            memref.store %e3, %sw[%o3] : memref<2048xf16, 3>
-            %e4 = vector.extract %d01[0] : f16 from vector<4xf16>
-            %o4 = arith.addi %swd, %k256 : index
-            memref.store %e4, %sw[%o4] : memref<2048xf16, 3>
-            %e5 = vector.extract %d01[1] : f16 from vector<4xf16>
-            %o5 = arith.addi %swd, %k320 : index
-            memref.store %e5, %sw[%o5] : memref<2048xf16, 3>
-            %e6 = vector.extract %d01[2] : f16 from vector<4xf16>
-            %o6 = arith.addi %swd, %k384 : index
-            memref.store %e6, %sw[%o6] : memref<2048xf16, 3>
-            %e7 = vector.extract %d01[3] : f16 from vector<4xf16>
-            %o7 = arith.addi %swd, %k448 : index
-            memref.store %e7, %sw[%o7] : memref<2048xf16, 3>
-            %e8 = vector.extract %d10[0] : f16 from vector<4xf16>
-            %o8 = arith.addi %swd, %k512 : index
-            memref.store %e8, %sw[%o8] : memref<2048xf16, 3>
-            %e9 = vector.extract %d10[1] : f16 from vector<4xf16>
-            %o9 = arith.addi %swd, %k576 : index
-            memref.store %e9, %sw[%o9] : memref<2048xf16, 3>
-            %e10 = vector.extract %d10[2] : f16 from vector<4xf16>
-            %o10 = arith.addi %swd, %k640 : index
-            memref.store %e10, %sw[%o10] : memref<2048xf16, 3>
-            %e11 = vector.extract %d10[3] : f16 from vector<4xf16>
-            %o11 = arith.addi %swd, %k704 : index
-            memref.store %e11, %sw[%o11] : memref<2048xf16, 3>
-            %e12 = vector.extract %d11[0] : f16 from vector<4xf16>
-            %o12 = arith.addi %swd, %k768 : index
-            memref.store %e12, %sw[%o12] : memref<2048xf16, 3>
-            %e13 = vector.extract %d11[1] : f16 from vector<4xf16>
-            %o13 = arith.addi %swd, %k832 : index
-            memref.store %e13, %sw[%o13] : memref<2048xf16, 3>
-            %e14 = vector.extract %d11[2] : f16 from vector<4xf16>
-            %o14 = arith.addi %swd, %k896 : index
-            memref.store %e14, %sw[%o14] : memref<2048xf16, 3>
-            %e15 = vector.extract %d11[3] : f16 from vector<4xf16>
-            %o15 = arith.addi %swd, %k960 : index
-            memref.store %e15, %sw[%o15] : memref<2048xf16, 3>
-            vector.store %h0, %sx[%sxd] {alignment = 8} : memref<1024xf16, 3>, vector<4xf16>
-            vector.store %h1, %sx[%sxd4] {alignment = 8} : memref<1024xf16, 3>, vector<4xf16>
-            gpu.barrier
-            %mm:8 = scf.if %busy1 -> (!gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">) {
-              vx.subgroup_schedule_barrier
-              %bo0_0f = arith.addi %rh32, %k0 : index
-              %mb0_0f = gpu.subgroup_mma_load_matrix %sw[%bo0_0f] {leadDimension = 64 : index} : memref<2048xf16, 3> -> !gpu.mma_matrix<8x8xf16, "BOp">
-              %bo1_0f = arith.addi %rh32, %k8 : index
-              %mb1_0f = gpu.subgroup_mma_load_matrix %sw[%bo1_0f] {leadDimension = 64 : index} : memref<2048xf16, 3> -> !gpu.mma_matrix<8x8xf16, "BOp">
-              %bo2_0f = arith.addi %rh32, %k16 : index
-              %mb2_0f = gpu.subgroup_mma_load_matrix %sw[%bo2_0f] {leadDimension = 64 : index} : memref<2048xf16, 3> -> !gpu.mma_matrix<8x8xf16, "BOp">
-              %bo3_0f = arith.addi %rh32, %k24 : index
-              %mb3_0f = gpu.subgroup_mma_load_matrix %sw[%bo3_0f] {leadDimension = 64 : index} : memref<2048xf16, 3> -> !gpu.mma_matrix<8x8xf16, "BOp">
-              vx.subgroup_schedule_barrier
-              %ao0_0f = arith.addi %th512, %k0 : index
-              %ma0_0f = gpu.subgroup_mma_load_matrix %sx[%ao0_0f] {leadDimension = 32 : index} : memref<1024xf16, 3> -> !gpu.mma_matrix<8x8xf16, "AOp">
-              %ao1_0f = arith.addi %th512, %k256 : index
-              %ma1_0f = gpu.subgroup_mma_load_matrix %sx[%ao1_0f] {leadDimension = 32 : index} : memref<1024xf16, 3> -> !gpu.mma_matrix<8x8xf16, "AOp">
-              vx.subgroup_schedule_barrier
-              %r0_0f = gpu.subgroup_mma_compute %ma0_0f, %mb0_0f, %a0 : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-              %r1_0f = gpu.subgroup_mma_compute %ma0_0f, %mb1_0f, %a1 : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-              %r2_0f = gpu.subgroup_mma_compute %ma0_0f, %mb2_0f, %a2 : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-              %r3_0f = gpu.subgroup_mma_compute %ma0_0f, %mb3_0f, %a3 : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-              %r4_0f = gpu.subgroup_mma_compute %ma1_0f, %mb0_0f, %a4 : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-              %r5_0f = gpu.subgroup_mma_compute %ma1_0f, %mb1_0f, %a5 : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-              %r6_0f = gpu.subgroup_mma_compute %ma1_0f, %mb2_0f, %a6 : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-              %r7_0f = gpu.subgroup_mma_compute %ma1_0f, %mb3_0f, %a7 : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-              vx.subgroup_schedule_barrier
-              %bo0_8f = arith.addi %rh32, %k512 : index
-              %mb0_8f = gpu.subgroup_mma_load_matrix %sw[%bo0_8f] {leadDimension = 64 : index} : memref<2048xf16, 3> -> !gpu.mma_matrix<8x8xf16, "BOp">
-              %bo1_8f = arith.addi %rh32, %k520 : index
-              %mb1_8f = gpu.subgroup_mma_load_matrix %sw[%bo1_8f] {leadDimension = 64 : index} : memref<2048xf16, 3> -> !gpu.mma_matrix<8x8xf16, "BOp">
-              %bo2_8f = arith.addi %rh32, %k528 : index
-              %mb2_8f = gpu.subgroup_mma_load_matrix %sw[%bo2_8f] {leadDimension = 64 : index} : memref<2048xf16, 3> -> !gpu.mma_matrix<8x8xf16, "BOp">
-              %bo3_8f = arith.addi %rh32, %k536 : index
-              %mb3_8f = gpu.subgroup_mma_load_matrix %sw[%bo3_8f] {leadDimension = 64 : index} : memref<2048xf16, 3> -> !gpu.mma_matrix<8x8xf16, "BOp">
-              vx.subgroup_schedule_barrier
-              %ao0_8f = arith.addi %th512, %k8 : index
-              %ma0_8f = gpu.subgroup_mma_load_matrix %sx[%ao0_8f] {leadDimension = 32 : index} : memref<1024xf16, 3> -> !gpu.mma_matrix<8x8xf16, "AOp">
-              %ao1_8f = arith.addi %th512, %k264 : index
-              %ma1_8f = gpu.subgroup_mma_load_matrix %sx[%ao1_8f] {leadDimension = 32 : index} : memref<1024xf16, 3> -> !gpu.mma_matrix<8x8xf16, "AOp">
-              vx.subgroup_schedule_barrier
-              %r0_8f = gpu.subgroup_mma_compute %ma0_8f, %mb0_8f, %r0_0f : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-              %r1_8f = gpu.subgroup_mma_compute %ma0_8f, %mb1_8f, %r1_0f : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-              %r2_8f = gpu.subgroup_mma_compute %ma0_8f, %mb2_8f, %r2_0f : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-              %r3_8f = gpu.subgroup_mma_compute %ma0_8f, %mb3_8f, %r3_0f : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-              %r4_8f = gpu.subgroup_mma_compute %ma1_8f, %mb0_8f, %r4_0f : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-              %r5_8f = gpu.subgroup_mma_compute %ma1_8f, %mb1_8f, %r5_0f : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-              %r6_8f = gpu.subgroup_mma_compute %ma1_8f, %mb2_8f, %r6_0f : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-              %r7_8f = gpu.subgroup_mma_compute %ma1_8f, %mb3_8f, %r7_0f : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-              vx.subgroup_schedule_barrier
-              %bo0_16f = arith.addi %rh32, %k1024 : index
-              %mb0_16f = gpu.subgroup_mma_load_matrix %sw[%bo0_16f] {leadDimension = 64 : index} : memref<2048xf16, 3> -> !gpu.mma_matrix<8x8xf16, "BOp">
-              %bo1_16f = arith.addi %rh32, %k1032 : index
-              %mb1_16f = gpu.subgroup_mma_load_matrix %sw[%bo1_16f] {leadDimension = 64 : index} : memref<2048xf16, 3> -> !gpu.mma_matrix<8x8xf16, "BOp">
-              %bo2_16f = arith.addi %rh32, %k1040 : index
-              %mb2_16f = gpu.subgroup_mma_load_matrix %sw[%bo2_16f] {leadDimension = 64 : index} : memref<2048xf16, 3> -> !gpu.mma_matrix<8x8xf16, "BOp">
-              %bo3_16f = arith.addi %rh32, %k1048 : index
-              %mb3_16f = gpu.subgroup_mma_load_matrix %sw[%bo3_16f] {leadDimension = 64 : index} : memref<2048xf16, 3> -> !gpu.mma_matrix<8x8xf16, "BOp">
-              vx.subgroup_schedule_barrier
-              %ao0_16f = arith.addi %th512, %k16 : index
-              %ma0_16f = gpu.subgroup_mma_load_matrix %sx[%ao0_16f] {leadDimension = 32 : index} : memref<1024xf16, 3> -> !gpu.mma_matrix<8x8xf16, "AOp">
-              %ao1_16f = arith.addi %th512, %k272 : index
-              %ma1_16f = gpu.subgroup_mma_load_matrix %sx[%ao1_16f] {leadDimension = 32 : index} : memref<1024xf16, 3> -> !gpu.mma_matrix<8x8xf16, "AOp">
-              vx.subgroup_schedule_barrier
-              %r0_16f = gpu.subgroup_mma_compute %ma0_16f, %mb0_16f, %r0_8f : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-              %r1_16f = gpu.subgroup_mma_compute %ma0_16f, %mb1_16f, %r1_8f : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-              %r2_16f = gpu.subgroup_mma_compute %ma0_16f, %mb2_16f, %r2_8f : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-              %r3_16f = gpu.subgroup_mma_compute %ma0_16f, %mb3_16f, %r3_8f : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-              %r4_16f = gpu.subgroup_mma_compute %ma1_16f, %mb0_16f, %r4_8f : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-              %r5_16f = gpu.subgroup_mma_compute %ma1_16f, %mb1_16f, %r5_8f : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-              %r6_16f = gpu.subgroup_mma_compute %ma1_16f, %mb2_16f, %r6_8f : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-              %r7_16f = gpu.subgroup_mma_compute %ma1_16f, %mb3_16f, %r7_8f : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-              vx.subgroup_schedule_barrier
-              %bo0_24f = arith.addi %rh32, %k1536 : index
-              %mb0_24f = gpu.subgroup_mma_load_matrix %sw[%bo0_24f] {leadDimension = 64 : index} : memref<2048xf16, 3> -> !gpu.mma_matrix<8x8xf16, "BOp">
-              %bo1_24f = arith.addi %rh32, %k1544 : index
-              %mb1_24f = gpu.subgroup_mma_load_matrix %sw[%bo1_24f] {leadDimension = 64 : index} : memref<2048xf16, 3> -> !gpu.mma_matrix<8x8xf16, "BOp">
-              %bo2_24f = arith.addi %rh32, %k1552 : index
-              %mb2_24f = gpu.subgroup_mma_load_matrix %sw[%bo2_24f] {leadDimension = 64 : index} : memref<2048xf16, 3> -> !gpu.mma_matrix<8x8xf16, "BOp">
-              %bo3_24f = arith.addi %rh32, %k1560 : index
-              %mb3_24f = gpu.subgroup_mma_load_matrix %sw[%bo3_24f] {leadDimension = 64 : index} : memref<2048xf16, 3> -> !gpu.mma_matrix<8x8xf16, "BOp">
-              vx.subgroup_schedule_barrier
-              %ao0_24f = arith.addi %th512, %k24 : index
-              %ma0_24f = gpu.subgroup_mma_load_matrix %sx[%ao0_24f] {leadDimension = 32 : index} : memref<1024xf16, 3> -> !gpu.mma_matrix<8x8xf16, "AOp">
-              %ao1_24f = arith.addi %th512, %k280 : index
-              %ma1_24f = gpu.subgroup_mma_load_matrix %sx[%ao1_24f] {leadDimension = 32 : index} : memref<1024xf16, 3> -> !gpu.mma_matrix<8x8xf16, "AOp">
-              vx.subgroup_schedule_barrier
-              %r0_24f = gpu.subgroup_mma_compute %ma0_24f, %mb0_24f, %r0_16f : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-              %r1_24f = gpu.subgroup_mma_compute %ma0_24f, %mb1_24f, %r1_16f : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-              %r2_24f = gpu.subgroup_mma_compute %ma0_24f, %mb2_24f, %r2_16f : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-              %r3_24f = gpu.subgroup_mma_compute %ma0_24f, %mb3_24f, %r3_16f : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-              %r4_24f = gpu.subgroup_mma_compute %ma1_24f, %mb0_24f, %r4_16f : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-              %r5_24f = gpu.subgroup_mma_compute %ma1_24f, %mb1_24f, %r5_16f : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-              %r6_24f = gpu.subgroup_mma_compute %ma1_24f, %mb2_24f, %r6_16f : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-              %r7_24f = gpu.subgroup_mma_compute %ma1_24f, %mb3_24f, %r7_16f : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-              scf.yield %r0_24f, %r1_24f, %r2_24f, %r3_24f, %r4_24f, %r5_24f, %r6_24f, %r7_24f : !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">
-            } else {
-              %mh:8 = scf.if %busy0 -> (!gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">) {
-                vx.subgroup_schedule_barrier
-                %bo0_0h = arith.addi %rh32, %k0 : index
-                %mb0_0h = gpu.subgroup_mma_load_matrix %sw[%bo0_0h] {leadDimension = 64 : index} : memref<2048xf16, 3> -> !gpu.mma_matrix<8x8xf16, "BOp">
-                %bo1_0h = arith.addi %rh32, %k8 : index
-                %mb1_0h = gpu.subgroup_mma_load_matrix %sw[%bo1_0h] {leadDimension = 64 : index} : memref<2048xf16, 3> -> !gpu.mma_matrix<8x8xf16, "BOp">
-                %bo2_0h = arith.addi %rh32, %k16 : index
-                %mb2_0h = gpu.subgroup_mma_load_matrix %sw[%bo2_0h] {leadDimension = 64 : index} : memref<2048xf16, 3> -> !gpu.mma_matrix<8x8xf16, "BOp">
-                %bo3_0h = arith.addi %rh32, %k24 : index
-                %mb3_0h = gpu.subgroup_mma_load_matrix %sw[%bo3_0h] {leadDimension = 64 : index} : memref<2048xf16, 3> -> !gpu.mma_matrix<8x8xf16, "BOp">
-                vx.subgroup_schedule_barrier
-                %ao0_0h = arith.addi %th512, %k0 : index
-                %ma0_0h = gpu.subgroup_mma_load_matrix %sx[%ao0_0h] {leadDimension = 32 : index} : memref<1024xf16, 3> -> !gpu.mma_matrix<8x8xf16, "AOp">
-                vx.subgroup_schedule_barrier
-                %r0_0h = gpu.subgroup_mma_compute %ma0_0h, %mb0_0h, %a0 : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-                %r1_0h = gpu.subgroup_mma_compute %ma0_0h, %mb1_0h, %a1 : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-                %r2_0h = gpu.subgroup_mma_compute %ma0_0h, %mb2_0h, %a2 : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-                %r3_0h = gpu.subgroup_mma_compute %ma0_0h, %mb3_0h, %a3 : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-                vx.subgroup_schedule_barrier
-                %bo0_8h = arith.addi %rh32, %k512 : index
-                %mb0_8h = gpu.subgroup_mma_load_matrix %sw[%bo0_8h] {leadDimension = 64 : index} : memref<2048xf16, 3> -> !gpu.mma_matrix<8x8xf16, "BOp">
-                %bo1_8h = arith.addi %rh32, %k520 : index
-                %mb1_8h = gpu.subgroup_mma_load_matrix %sw[%bo1_8h] {leadDimension = 64 : index} : memref<2048xf16, 3> -> !gpu.mma_matrix<8x8xf16, "BOp">
-                %bo2_8h = arith.addi %rh32, %k528 : index
-                %mb2_8h = gpu.subgroup_mma_load_matrix %sw[%bo2_8h] {leadDimension = 64 : index} : memref<2048xf16, 3> -> !gpu.mma_matrix<8x8xf16, "BOp">
-                %bo3_8h = arith.addi %rh32, %k536 : index
-                %mb3_8h = gpu.subgroup_mma_load_matrix %sw[%bo3_8h] {leadDimension = 64 : index} : memref<2048xf16, 3> -> !gpu.mma_matrix<8x8xf16, "BOp">
-                vx.subgroup_schedule_barrier
-                %ao0_8h = arith.addi %th512, %k8 : index
-                %ma0_8h = gpu.subgroup_mma_load_matrix %sx[%ao0_8h] {leadDimension = 32 : index} : memref<1024xf16, 3> -> !gpu.mma_matrix<8x8xf16, "AOp">
-                vx.subgroup_schedule_barrier
-                %r0_8h = gpu.subgroup_mma_compute %ma0_8h, %mb0_8h, %r0_0h : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-                %r1_8h = gpu.subgroup_mma_compute %ma0_8h, %mb1_8h, %r1_0h : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-                %r2_8h = gpu.subgroup_mma_compute %ma0_8h, %mb2_8h, %r2_0h : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-                %r3_8h = gpu.subgroup_mma_compute %ma0_8h, %mb3_8h, %r3_0h : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-                vx.subgroup_schedule_barrier
-                %bo0_16h = arith.addi %rh32, %k1024 : index
-                %mb0_16h = gpu.subgroup_mma_load_matrix %sw[%bo0_16h] {leadDimension = 64 : index} : memref<2048xf16, 3> -> !gpu.mma_matrix<8x8xf16, "BOp">
-                %bo1_16h = arith.addi %rh32, %k1032 : index
-                %mb1_16h = gpu.subgroup_mma_load_matrix %sw[%bo1_16h] {leadDimension = 64 : index} : memref<2048xf16, 3> -> !gpu.mma_matrix<8x8xf16, "BOp">
-                %bo2_16h = arith.addi %rh32, %k1040 : index
-                %mb2_16h = gpu.subgroup_mma_load_matrix %sw[%bo2_16h] {leadDimension = 64 : index} : memref<2048xf16, 3> -> !gpu.mma_matrix<8x8xf16, "BOp">
-                %bo3_16h = arith.addi %rh32, %k1048 : index
-                %mb3_16h = gpu.subgroup_mma_load_matrix %sw[%bo3_16h] {leadDimension = 64 : index} : memref<2048xf16, 3> -> !gpu.mma_matrix<8x8xf16, "BOp">
-                vx.subgroup_schedule_barrier
-                %ao0_16h = arith.addi %th512, %k16 : index
-                %ma0_16h = gpu.subgroup_mma_load_matrix %sx[%ao0_16h] {leadDimension = 32 : index} : memref<1024xf16, 3> -> !gpu.mma_matrix<8x8xf16, "AOp">
-                vx.subgroup_schedule_barrier
-                %r0_16h = gpu.subgroup_mma_compute %ma0_16h, %mb0_16h, %r0_8h : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-                %r1_16h = gpu.subgroup_mma_compute %ma0_16h, %mb1_16h, %r1_8h : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-                %r2_16h = gpu.subgroup_mma_compute %ma0_16h, %mb2_16h, %r2_8h : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-                %r3_16h = gpu.subgroup_mma_compute %ma0_16h, %mb3_16h, %r3_8h : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-                vx.subgroup_schedule_barrier
-                %bo0_24h = arith.addi %rh32, %k1536 : index
-                %mb0_24h = gpu.subgroup_mma_load_matrix %sw[%bo0_24h] {leadDimension = 64 : index} : memref<2048xf16, 3> -> !gpu.mma_matrix<8x8xf16, "BOp">
-                %bo1_24h = arith.addi %rh32, %k1544 : index
-                %mb1_24h = gpu.subgroup_mma_load_matrix %sw[%bo1_24h] {leadDimension = 64 : index} : memref<2048xf16, 3> -> !gpu.mma_matrix<8x8xf16, "BOp">
-                %bo2_24h = arith.addi %rh32, %k1552 : index
-                %mb2_24h = gpu.subgroup_mma_load_matrix %sw[%bo2_24h] {leadDimension = 64 : index} : memref<2048xf16, 3> -> !gpu.mma_matrix<8x8xf16, "BOp">
-                %bo3_24h = arith.addi %rh32, %k1560 : index
-                %mb3_24h = gpu.subgroup_mma_load_matrix %sw[%bo3_24h] {leadDimension = 64 : index} : memref<2048xf16, 3> -> !gpu.mma_matrix<8x8xf16, "BOp">
-                vx.subgroup_schedule_barrier
-                %ao0_24h = arith.addi %th512, %k24 : index
-                %ma0_24h = gpu.subgroup_mma_load_matrix %sx[%ao0_24h] {leadDimension = 32 : index} : memref<1024xf16, 3> -> !gpu.mma_matrix<8x8xf16, "AOp">
-                vx.subgroup_schedule_barrier
-                %r0_24h = gpu.subgroup_mma_compute %ma0_24h, %mb0_24h, %r0_16h : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-                %r1_24h = gpu.subgroup_mma_compute %ma0_24h, %mb1_24h, %r1_16h : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-                %r2_24h = gpu.subgroup_mma_compute %ma0_24h, %mb2_24h, %r2_16h : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-                %r3_24h = gpu.subgroup_mma_compute %ma0_24h, %mb3_24h, %r3_16h : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-                scf.yield %r0_24h, %r1_24h, %r2_24h, %r3_24h, %a4, %a5, %a6, %a7 : !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">
-              } else {
-                scf.yield %a0, %a1, %a2, %a3, %a4, %a5, %a6, %a7 : !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">
-              }
-              scf.yield %mh#0, %mh#1, %mh#2, %mh#3, %mh#4, %mh#5, %mh#6, %mh#7 : !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">
-            }
-            scf.yield %mm#0, %mm#1, %mm#2, %mm#3, %mm#4, %mm#5, %mm#6, %mm#7 : !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">
-          }
-          %yr0 = arith.addi %tb32, %th16 : index
-          %yr1 = arith.addi %yr0, %k8 : index
-          %yc0 = arith.addi %rb64, %rh32 : index
-          %yc1 = arith.addi %yc0, %k8 : index
-          %yc2 = arith.addi %yc0, %k16 : index
-          %yc3 = arith.addi %yc0, %k24 : index
-          gpu.subgroup_mma_store_matrix %res#0, %y[%yr0, %yc0] {leadDimension = 0 : index} : !gpu.mma_matrix<8x8xf32, "COp">, memref<?x?xf32>
-          gpu.subgroup_mma_store_matrix %res#1, %y[%yr0, %yc1] {leadDimension = 0 : index} : !gpu.mma_matrix<8x8xf32, "COp">, memref<?x?xf32>
-          gpu.subgroup_mma_store_matrix %res#2, %y[%yr0, %yc2] {leadDimension = 0 : index} : !gpu.mma_matrix<8x8xf32, "COp">, memref<?x?xf32>
-          gpu.subgroup_mma_store_matrix %res#3, %y[%yr0, %yc3] {leadDimension = 0 : index} : !gpu.mma_matrix<8x8xf32, "COp">, memref<?x?xf32>
-          gpu.subgroup_mma_store_matrix %res#4, %y[%yr1, %yc0] {leadDimension = 0 : index} : !gpu.mma_matrix<8x8xf32, "COp">, memref<?x?xf32>
-          gpu.subgroup_mma_store_matrix %res#5, %y[%yr1, %yc1] {leadDimension = 0 : index} : !gpu.mma_matrix<8x8xf32, "COp">, memref<?x?xf32>
-          gpu.subgroup_mma_store_matrix %res#6, %y[%yr1, %yc2] {leadDimension = 0 : index} : !gpu.mma_matrix<8x8xf32, "COp">, memref<?x?xf32>
-          gpu.subgroup_mma_store_matrix %res#7, %y[%yr1, %yc3] {leadDimension = 0 : index} : !gpu.mma_matrix<8x8xf32, "COp">, memref<?x?xf32>
-          macro.yield %tb : i32
-        } };
-      }
-    }
-  }
-  return;
-}
-
-/// pf_mm_q4_mlir with blocks of 64 tokens x 64 rows, for the dense products: each weight that a
-/// block decodes serves 64 tokens in place of 32. Each SIMD group makes 32 tokens x 32 rows. It does
-/// not skip padding. `list` and `y` need the tokens of whole blocks of 64.
-///
-/// scripts/mlir_kernels/expert_product.py --t64 writes this function: change that script, not the
-/// MLIR.
-pkg fn pf_mm_q4_mlir64(y : &mut Tensor<f32, [?, ?], Memory::HBM>, w : &Tensor<u32, [?], Memory::HBM>, scales : &Tensor<f16, [?], Memory::HBM>, x : &Tensor<f32, [?, ?], Memory::HBM>, list : &Tensor<i32, [?], Memory::HBM>, bases : &Tensor<i32, [?], Memory::HBM>, stride : i32, rows : i32, cols : i32, tiles : i32) -> void {
-  spawn on(Topology::Device) {
-    for rb in 0..rows / 64 across blocks {
-      for tb in 0..(tiles + 3) / 4 across blocks {
-        let mut sw = unsafe { Tensor<f16, [2048], Memory::SMEM>::uninit() };
-        let mut sx = unsafe { Tensor<f16, [2048], Memory::SMEM>::uninit() };
-        let _d = unsafe { mlir!( threads : 128, inputs : (%sw = &mut sw : memref<2048xf16, 3>, %sx = &mut sx : memref<2048xf16, 3>, %y = y : memref<?x?xf32>, %w = w : memref<?xi32>, %sc = scales : memref<?xf16>, %x = x : memref<?x?xf32>, %list = list : memref<?xi32>, %bases = bases : memref<?xi32>, %stride = stride : i32, %cols = cols : i32, %rb = rb : i32, %tb = tb : i32), returns : i32, dialects : ["arith", "memref", "scf", "gpu", "vector", "vx"], ensures : [writes_only(sw), writes_only(sx), reads_only(w), reads_only(scales), reads_only(x), reads_only(list), reads_only(bases), writes_only(y[tb * 64..tb * 64 + 64][rb * 64..rb * 64 + 64])]) {
-          %k0 = arith.constant 0 : index
-          %k1 = arith.constant 1 : index
-          %k2 = arith.constant 2 : index
-          %k4 = arith.constant 4 : index
-          %k8 = arith.constant 8 : index
-          %k16 = arith.constant 16 : index
-          %k24 = arith.constant 24 : index
-          %k32 = arith.constant 32 : index
-          %k64 = arith.constant 64 : index
-          %k128 = arith.constant 128 : index
-          %k192 = arith.constant 192 : index
-          %k256 = arith.constant 256 : index
-          %k264 = arith.constant 264 : index
-          %k272 = arith.constant 272 : index
-          %k280 = arith.constant 280 : index
-          %k320 = arith.constant 320 : index
-          %k384 = arith.constant 384 : index
-          %k448 = arith.constant 448 : index
-          %k512 = arith.constant 512 : index
-          %k520 = arith.constant 520 : index
-          %k528 = arith.constant 528 : index
-          %k536 = arith.constant 536 : index
-          %k576 = arith.constant 576 : index
-          %k640 = arith.constant 640 : index
-          %k704 = arith.constant 704 : index
-          %k768 = arith.constant 768 : index
-          %k776 = arith.constant 776 : index
-          %k784 = arith.constant 784 : index
-          %k792 = arith.constant 792 : index
-          %k832 = arith.constant 832 : index
-          %k896 = arith.constant 896 : index
-          %k960 = arith.constant 960 : index
-          %k1024 = arith.constant 1024 : index
-          %k1032 = arith.constant 1032 : index
-          %k1040 = arith.constant 1040 : index
-          %k1048 = arith.constant 1048 : index
-          %k1536 = arith.constant 1536 : index
-          %k1544 = arith.constant 1544 : index
-          %k1552 = arith.constant 1552 : index
-          %k1560 = arith.constant 1560 : index
-          %tid = gpu.thread_id x
-          %sg = arith.divui %tid, %k32 : index
-          %l = arith.remui %tid, %k32 : index
-          %th = arith.divui %sg, %k2 : index
-          %rh = arith.remui %sg, %k2 : index
-          %rbi = arith.index_cast %rb : i32 to index
-          %tbi = arith.index_cast %tb : i32 to index
-          %stridei = arith.index_cast %stride : i32 to index
-          %colsi = arith.index_cast %cols : i32 to index
-          %G = arith.divui %colsi, %k32 : index
-          %WPR = arith.divui %colsi, %k8 : index
-          %tbb = arith.muli %tbi, %k4 : index
-          %base32 = memref.load %bases[%tbb] : memref<?xi32>
-          %zi = arith.constant 0 : i32
-          %bok = arith.cmpi sge, %base32, %zi : i32
-          %basec = arith.maxsi %base32, %zi : i32
-          %base = arith.index_cast %basec : i32 to index
-          %Gl = arith.select %bok, %G, %k0 : index
-          %sg16 = arith.muli %sg, %k16 : index
-          %l2 = arith.divui %l, %k2 : index
-          %kh = arith.remui %l, %k2 : index
-          %rl = arith.addi %sg16, %l2 : index
-          %rb64 = arith.muli %rbi, %k64 : index
-          %r = arith.addi %rb64, %rl : index
-          %bs = arith.muli %base, %stridei : index
-          %row = arith.addi %bs, %r : index
-          %rw = arith.muli %row, %WPR : index
-          %kh2 = arith.muli %kh, %k2 : index
-          %wbase = arith.addi %rw, %kh2 : index
-          %sbase = arith.muli %row, %G : index
-          %kh1024 = arith.muli %kh, %k1024 : index
-          %swd = arith.addi %kh1024, %rl : index
-          %sg8 = arith.muli %sg, %k8 : index
-          %l4 = arith.divui %l, %k4 : index
-          %lm4 = arith.remui %l, %k4 : index
-          %tl = arith.addi %sg8, %l4 : index
-          %cl = arith.muli %lm4, %k8 : index
-          %tb32 = arith.muli %tbi, %k64 : index
-          %li = arith.addi %tb32, %tl : index
-          %from32 = memref.load %list[%li] : memref<?xi32>
-          %live = arith.cmpi sge, %from32, %zi : i32
-          %fromc = arith.maxsi %from32, %zi : i32
-          %from = arith.index_cast %fromc : i32 to index
-          %tl32 = arith.muli %tl, %k32 : index
-          %sxd = arith.addi %tl32, %cl : index
-          %sxd4 = arith.addi %sxd, %k4 : index
-          %tl_1 = arith.addi %tl, %k32 : index
-          %li_1 = arith.addi %tb32, %tl_1 : index
-          %from32_1 = memref.load %list[%li_1] : memref<?xi32>
-          %live_1 = arith.cmpi sge, %from32_1, %zi : i32
-          %fromc_1 = arith.maxsi %from32_1, %zi : i32
-          %from_1 = arith.index_cast %fromc_1 : i32 to index
-          %tl32_1 = arith.muli %tl_1, %k32 : index
-          %sxd_1 = arith.addi %tl32_1, %cl : index
-          %sxd4_1 = arith.addi %sxd_1, %k4 : index
-          %shl = arith.constant dense<[0, 4, 8, 12]> : vector<4xi32>
-          %shh = arith.constant dense<[16, 20, 24, 28]> : vector<4xi32>
-          %m15 = arith.constant dense<15> : vector<4xi32>
-          %vz = arith.constant dense<0.0> : vector<4xf32>
-          %m8 = arith.constant -8.0 : f16
-          %zf = arith.constant 0.0 : f32
-          %z = gpu.subgroup_mma_constant_matrix %zf : !gpu.mma_matrix<8x8xf32, "COp">
-          %th512 = arith.muli %th, %k1024 : index
-          %th16 = arith.muli %th, %k32 : index
-          %rh32 = arith.muli %rh, %k32 : index
-          %res:16 = scf.for %g = %k0 to %Gl step %k1 iter_args(%a0 = %z, %a1 = %z, %a2 = %z, %a3 = %z, %a4 = %z, %a5 = %z, %a6 = %z, %a7 = %z, %a8 = %z, %a9 = %z, %a10 = %z, %a11 = %z, %a12 = %z, %a13 = %z, %a14 = %z, %a15 = %z) -> (!gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">) {
-            %g4 = arith.muli %g, %k4 : index
-            %wa = arith.addi %wbase, %g4 : index
-            %q = vector.load %w[%wa] {alignment = 8} : memref<?xi32>, vector<2xi32>
-            %sa = arith.addi %sbase, %g : index
-            %s = memref.load %sc[%sa] : memref<?xf16>
-            %m = arith.mulf %s, %m8 : f16
-            %sv = vector.broadcast %s : f16 to vector<4xf16>
-            %mv = vector.broadcast %m : f16 to vector<4xf16>
-            %q0 = vector.extract %q[0] : i32 from vector<2xi32>
-            %qb0 = vector.broadcast %q0 : i32 to vector<4xi32>
-            %s00 = arith.shrui %qb0, %shl : vector<4xi32>
-            %n00 = arith.andi %s00, %m15 : vector<4xi32>
-            %f00 = arith.uitofp %n00 : vector<4xi32> to vector<4xf16>
-            %d00 = vector.fma %f00, %sv, %mv : vector<4xf16>
-            %s01 = arith.shrui %qb0, %shh : vector<4xi32>
-            %n01 = arith.andi %s01, %m15 : vector<4xi32>
-            %f01 = arith.uitofp %n01 : vector<4xi32> to vector<4xf16>
-            %d01 = vector.fma %f01, %sv, %mv : vector<4xf16>
-            %q1 = vector.extract %q[1] : i32 from vector<2xi32>
-            %qb1 = vector.broadcast %q1 : i32 to vector<4xi32>
-            %s10 = arith.shrui %qb1, %shl : vector<4xi32>
-            %n10 = arith.andi %s10, %m15 : vector<4xi32>
-            %f10 = arith.uitofp %n10 : vector<4xi32> to vector<4xf16>
-            %d10 = vector.fma %f10, %sv, %mv : vector<4xf16>
-            %s11 = arith.shrui %qb1, %shh : vector<4xi32>
-            %n11 = arith.andi %s11, %m15 : vector<4xi32>
-            %f11 = arith.uitofp %n11 : vector<4xi32> to vector<4xf16>
-            %d11 = vector.fma %f11, %sv, %mv : vector<4xf16>
-            %g32 = arith.muli %g, %k32 : index
-            %xc = arith.addi %g32, %cl : index
-            %xc4 = arith.addi %xc, %k4 : index
-            %x0r = vector.load %x[%from, %xc] {alignment = 16} : memref<?x?xf32>, vector<4xf32>
-            %x1r = vector.load %x[%from, %xc4] {alignment = 16} : memref<?x?xf32>, vector<4xf32>
-            %x0 = arith.select %live, %x0r, %vz : vector<4xf32>
-            %x1 = arith.select %live, %x1r, %vz : vector<4xf32>
-            %h0 = arith.truncf %x0 : vector<4xf32> to vector<4xf16>
-            %h1 = arith.truncf %x1 : vector<4xf32> to vector<4xf16>
-            %x0r_1 = vector.load %x[%from_1, %xc] {alignment = 16} : memref<?x?xf32>, vector<4xf32>
-            %x1r_1 = vector.load %x[%from_1, %xc4] {alignment = 16} : memref<?x?xf32>, vector<4xf32>
-            %x0_1 = arith.select %live_1, %x0r_1, %vz : vector<4xf32>
-            %x1_1 = arith.select %live_1, %x1r_1, %vz : vector<4xf32>
-            %h0_1 = arith.truncf %x0_1 : vector<4xf32> to vector<4xf16>
-            %h1_1 = arith.truncf %x1_1 : vector<4xf32> to vector<4xf16>
-            gpu.barrier
-            %e0 = vector.extract %d00[0] : f16 from vector<4xf16>
-            memref.store %e0, %sw[%swd] : memref<2048xf16, 3>
-            %e1 = vector.extract %d00[1] : f16 from vector<4xf16>
-            %o1 = arith.addi %swd, %k64 : index
-            memref.store %e1, %sw[%o1] : memref<2048xf16, 3>
-            %e2 = vector.extract %d00[2] : f16 from vector<4xf16>
-            %o2 = arith.addi %swd, %k128 : index
-            memref.store %e2, %sw[%o2] : memref<2048xf16, 3>
-            %e3 = vector.extract %d00[3] : f16 from vector<4xf16>
-            %o3 = arith.addi %swd, %k192 : index
-            memref.store %e3, %sw[%o3] : memref<2048xf16, 3>
-            %e4 = vector.extract %d01[0] : f16 from vector<4xf16>
-            %o4 = arith.addi %swd, %k256 : index
-            memref.store %e4, %sw[%o4] : memref<2048xf16, 3>
-            %e5 = vector.extract %d01[1] : f16 from vector<4xf16>
-            %o5 = arith.addi %swd, %k320 : index
-            memref.store %e5, %sw[%o5] : memref<2048xf16, 3>
-            %e6 = vector.extract %d01[2] : f16 from vector<4xf16>
-            %o6 = arith.addi %swd, %k384 : index
-            memref.store %e6, %sw[%o6] : memref<2048xf16, 3>
-            %e7 = vector.extract %d01[3] : f16 from vector<4xf16>
-            %o7 = arith.addi %swd, %k448 : index
-            memref.store %e7, %sw[%o7] : memref<2048xf16, 3>
-            %e8 = vector.extract %d10[0] : f16 from vector<4xf16>
-            %o8 = arith.addi %swd, %k512 : index
-            memref.store %e8, %sw[%o8] : memref<2048xf16, 3>
-            %e9 = vector.extract %d10[1] : f16 from vector<4xf16>
-            %o9 = arith.addi %swd, %k576 : index
-            memref.store %e9, %sw[%o9] : memref<2048xf16, 3>
-            %e10 = vector.extract %d10[2] : f16 from vector<4xf16>
-            %o10 = arith.addi %swd, %k640 : index
-            memref.store %e10, %sw[%o10] : memref<2048xf16, 3>
-            %e11 = vector.extract %d10[3] : f16 from vector<4xf16>
-            %o11 = arith.addi %swd, %k704 : index
-            memref.store %e11, %sw[%o11] : memref<2048xf16, 3>
-            %e12 = vector.extract %d11[0] : f16 from vector<4xf16>
-            %o12 = arith.addi %swd, %k768 : index
-            memref.store %e12, %sw[%o12] : memref<2048xf16, 3>
-            %e13 = vector.extract %d11[1] : f16 from vector<4xf16>
-            %o13 = arith.addi %swd, %k832 : index
-            memref.store %e13, %sw[%o13] : memref<2048xf16, 3>
-            %e14 = vector.extract %d11[2] : f16 from vector<4xf16>
-            %o14 = arith.addi %swd, %k896 : index
-            memref.store %e14, %sw[%o14] : memref<2048xf16, 3>
-            %e15 = vector.extract %d11[3] : f16 from vector<4xf16>
-            %o15 = arith.addi %swd, %k960 : index
-            memref.store %e15, %sw[%o15] : memref<2048xf16, 3>
-            vector.store %h0, %sx[%sxd] {alignment = 8} : memref<2048xf16, 3>, vector<4xf16>
-            vector.store %h1, %sx[%sxd4] {alignment = 8} : memref<2048xf16, 3>, vector<4xf16>
-            vector.store %h0_1, %sx[%sxd_1] {alignment = 8} : memref<2048xf16, 3>, vector<4xf16>
-            vector.store %h1_1, %sx[%sxd4_1] {alignment = 8} : memref<2048xf16, 3>, vector<4xf16>
-            gpu.barrier
-            vx.subgroup_schedule_barrier
-            %bo0_0 = arith.addi %rh32, %k0 : index
-            %mb0_0 = gpu.subgroup_mma_load_matrix %sw[%bo0_0] {leadDimension = 64 : index} : memref<2048xf16, 3> -> !gpu.mma_matrix<8x8xf16, "BOp">
-            %bo1_0 = arith.addi %rh32, %k8 : index
-            %mb1_0 = gpu.subgroup_mma_load_matrix %sw[%bo1_0] {leadDimension = 64 : index} : memref<2048xf16, 3> -> !gpu.mma_matrix<8x8xf16, "BOp">
-            %bo2_0 = arith.addi %rh32, %k16 : index
-            %mb2_0 = gpu.subgroup_mma_load_matrix %sw[%bo2_0] {leadDimension = 64 : index} : memref<2048xf16, 3> -> !gpu.mma_matrix<8x8xf16, "BOp">
-            %bo3_0 = arith.addi %rh32, %k24 : index
-            %mb3_0 = gpu.subgroup_mma_load_matrix %sw[%bo3_0] {leadDimension = 64 : index} : memref<2048xf16, 3> -> !gpu.mma_matrix<8x8xf16, "BOp">
-            vx.subgroup_schedule_barrier
-            %ao0_0 = arith.addi %th512, %k0 : index
-            %ma0_0 = gpu.subgroup_mma_load_matrix %sx[%ao0_0] {leadDimension = 32 : index} : memref<2048xf16, 3> -> !gpu.mma_matrix<8x8xf16, "AOp">
-            %ao1_0 = arith.addi %th512, %k256 : index
-            %ma1_0 = gpu.subgroup_mma_load_matrix %sx[%ao1_0] {leadDimension = 32 : index} : memref<2048xf16, 3> -> !gpu.mma_matrix<8x8xf16, "AOp">
-            %ao2_0 = arith.addi %th512, %k512 : index
-            %ma2_0 = gpu.subgroup_mma_load_matrix %sx[%ao2_0] {leadDimension = 32 : index} : memref<2048xf16, 3> -> !gpu.mma_matrix<8x8xf16, "AOp">
-            %ao3_0 = arith.addi %th512, %k768 : index
-            %ma3_0 = gpu.subgroup_mma_load_matrix %sx[%ao3_0] {leadDimension = 32 : index} : memref<2048xf16, 3> -> !gpu.mma_matrix<8x8xf16, "AOp">
-            vx.subgroup_schedule_barrier
-            %r0_0 = gpu.subgroup_mma_compute %ma0_0, %mb0_0, %a0 : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-            %r1_0 = gpu.subgroup_mma_compute %ma0_0, %mb1_0, %a1 : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-            %r2_0 = gpu.subgroup_mma_compute %ma0_0, %mb2_0, %a2 : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-            %r3_0 = gpu.subgroup_mma_compute %ma0_0, %mb3_0, %a3 : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-            %r4_0 = gpu.subgroup_mma_compute %ma1_0, %mb0_0, %a4 : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-            %r5_0 = gpu.subgroup_mma_compute %ma1_0, %mb1_0, %a5 : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-            %r6_0 = gpu.subgroup_mma_compute %ma1_0, %mb2_0, %a6 : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-            %r7_0 = gpu.subgroup_mma_compute %ma1_0, %mb3_0, %a7 : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-            %r8_0 = gpu.subgroup_mma_compute %ma2_0, %mb0_0, %a8 : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-            %r9_0 = gpu.subgroup_mma_compute %ma2_0, %mb1_0, %a9 : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-            %r10_0 = gpu.subgroup_mma_compute %ma2_0, %mb2_0, %a10 : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-            %r11_0 = gpu.subgroup_mma_compute %ma2_0, %mb3_0, %a11 : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-            %r12_0 = gpu.subgroup_mma_compute %ma3_0, %mb0_0, %a12 : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-            %r13_0 = gpu.subgroup_mma_compute %ma3_0, %mb1_0, %a13 : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-            %r14_0 = gpu.subgroup_mma_compute %ma3_0, %mb2_0, %a14 : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-            %r15_0 = gpu.subgroup_mma_compute %ma3_0, %mb3_0, %a15 : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-            vx.subgroup_schedule_barrier
-            %bo0_8 = arith.addi %rh32, %k512 : index
-            %mb0_8 = gpu.subgroup_mma_load_matrix %sw[%bo0_8] {leadDimension = 64 : index} : memref<2048xf16, 3> -> !gpu.mma_matrix<8x8xf16, "BOp">
-            %bo1_8 = arith.addi %rh32, %k520 : index
-            %mb1_8 = gpu.subgroup_mma_load_matrix %sw[%bo1_8] {leadDimension = 64 : index} : memref<2048xf16, 3> -> !gpu.mma_matrix<8x8xf16, "BOp">
-            %bo2_8 = arith.addi %rh32, %k528 : index
-            %mb2_8 = gpu.subgroup_mma_load_matrix %sw[%bo2_8] {leadDimension = 64 : index} : memref<2048xf16, 3> -> !gpu.mma_matrix<8x8xf16, "BOp">
-            %bo3_8 = arith.addi %rh32, %k536 : index
-            %mb3_8 = gpu.subgroup_mma_load_matrix %sw[%bo3_8] {leadDimension = 64 : index} : memref<2048xf16, 3> -> !gpu.mma_matrix<8x8xf16, "BOp">
-            vx.subgroup_schedule_barrier
-            %ao0_8 = arith.addi %th512, %k8 : index
-            %ma0_8 = gpu.subgroup_mma_load_matrix %sx[%ao0_8] {leadDimension = 32 : index} : memref<2048xf16, 3> -> !gpu.mma_matrix<8x8xf16, "AOp">
-            %ao1_8 = arith.addi %th512, %k264 : index
-            %ma1_8 = gpu.subgroup_mma_load_matrix %sx[%ao1_8] {leadDimension = 32 : index} : memref<2048xf16, 3> -> !gpu.mma_matrix<8x8xf16, "AOp">
-            %ao2_8 = arith.addi %th512, %k520 : index
-            %ma2_8 = gpu.subgroup_mma_load_matrix %sx[%ao2_8] {leadDimension = 32 : index} : memref<2048xf16, 3> -> !gpu.mma_matrix<8x8xf16, "AOp">
-            %ao3_8 = arith.addi %th512, %k776 : index
-            %ma3_8 = gpu.subgroup_mma_load_matrix %sx[%ao3_8] {leadDimension = 32 : index} : memref<2048xf16, 3> -> !gpu.mma_matrix<8x8xf16, "AOp">
-            vx.subgroup_schedule_barrier
-            %r0_8 = gpu.subgroup_mma_compute %ma0_8, %mb0_8, %r0_0 : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-            %r1_8 = gpu.subgroup_mma_compute %ma0_8, %mb1_8, %r1_0 : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-            %r2_8 = gpu.subgroup_mma_compute %ma0_8, %mb2_8, %r2_0 : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-            %r3_8 = gpu.subgroup_mma_compute %ma0_8, %mb3_8, %r3_0 : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-            %r4_8 = gpu.subgroup_mma_compute %ma1_8, %mb0_8, %r4_0 : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-            %r5_8 = gpu.subgroup_mma_compute %ma1_8, %mb1_8, %r5_0 : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-            %r6_8 = gpu.subgroup_mma_compute %ma1_8, %mb2_8, %r6_0 : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-            %r7_8 = gpu.subgroup_mma_compute %ma1_8, %mb3_8, %r7_0 : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-            %r8_8 = gpu.subgroup_mma_compute %ma2_8, %mb0_8, %r8_0 : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-            %r9_8 = gpu.subgroup_mma_compute %ma2_8, %mb1_8, %r9_0 : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-            %r10_8 = gpu.subgroup_mma_compute %ma2_8, %mb2_8, %r10_0 : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-            %r11_8 = gpu.subgroup_mma_compute %ma2_8, %mb3_8, %r11_0 : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-            %r12_8 = gpu.subgroup_mma_compute %ma3_8, %mb0_8, %r12_0 : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-            %r13_8 = gpu.subgroup_mma_compute %ma3_8, %mb1_8, %r13_0 : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-            %r14_8 = gpu.subgroup_mma_compute %ma3_8, %mb2_8, %r14_0 : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-            %r15_8 = gpu.subgroup_mma_compute %ma3_8, %mb3_8, %r15_0 : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-            vx.subgroup_schedule_barrier
-            %bo0_16 = arith.addi %rh32, %k1024 : index
-            %mb0_16 = gpu.subgroup_mma_load_matrix %sw[%bo0_16] {leadDimension = 64 : index} : memref<2048xf16, 3> -> !gpu.mma_matrix<8x8xf16, "BOp">
-            %bo1_16 = arith.addi %rh32, %k1032 : index
-            %mb1_16 = gpu.subgroup_mma_load_matrix %sw[%bo1_16] {leadDimension = 64 : index} : memref<2048xf16, 3> -> !gpu.mma_matrix<8x8xf16, "BOp">
-            %bo2_16 = arith.addi %rh32, %k1040 : index
-            %mb2_16 = gpu.subgroup_mma_load_matrix %sw[%bo2_16] {leadDimension = 64 : index} : memref<2048xf16, 3> -> !gpu.mma_matrix<8x8xf16, "BOp">
-            %bo3_16 = arith.addi %rh32, %k1048 : index
-            %mb3_16 = gpu.subgroup_mma_load_matrix %sw[%bo3_16] {leadDimension = 64 : index} : memref<2048xf16, 3> -> !gpu.mma_matrix<8x8xf16, "BOp">
-            vx.subgroup_schedule_barrier
-            %ao0_16 = arith.addi %th512, %k16 : index
-            %ma0_16 = gpu.subgroup_mma_load_matrix %sx[%ao0_16] {leadDimension = 32 : index} : memref<2048xf16, 3> -> !gpu.mma_matrix<8x8xf16, "AOp">
-            %ao1_16 = arith.addi %th512, %k272 : index
-            %ma1_16 = gpu.subgroup_mma_load_matrix %sx[%ao1_16] {leadDimension = 32 : index} : memref<2048xf16, 3> -> !gpu.mma_matrix<8x8xf16, "AOp">
-            %ao2_16 = arith.addi %th512, %k528 : index
-            %ma2_16 = gpu.subgroup_mma_load_matrix %sx[%ao2_16] {leadDimension = 32 : index} : memref<2048xf16, 3> -> !gpu.mma_matrix<8x8xf16, "AOp">
-            %ao3_16 = arith.addi %th512, %k784 : index
-            %ma3_16 = gpu.subgroup_mma_load_matrix %sx[%ao3_16] {leadDimension = 32 : index} : memref<2048xf16, 3> -> !gpu.mma_matrix<8x8xf16, "AOp">
-            vx.subgroup_schedule_barrier
-            %r0_16 = gpu.subgroup_mma_compute %ma0_16, %mb0_16, %r0_8 : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-            %r1_16 = gpu.subgroup_mma_compute %ma0_16, %mb1_16, %r1_8 : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-            %r2_16 = gpu.subgroup_mma_compute %ma0_16, %mb2_16, %r2_8 : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-            %r3_16 = gpu.subgroup_mma_compute %ma0_16, %mb3_16, %r3_8 : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-            %r4_16 = gpu.subgroup_mma_compute %ma1_16, %mb0_16, %r4_8 : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-            %r5_16 = gpu.subgroup_mma_compute %ma1_16, %mb1_16, %r5_8 : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-            %r6_16 = gpu.subgroup_mma_compute %ma1_16, %mb2_16, %r6_8 : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-            %r7_16 = gpu.subgroup_mma_compute %ma1_16, %mb3_16, %r7_8 : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-            %r8_16 = gpu.subgroup_mma_compute %ma2_16, %mb0_16, %r8_8 : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-            %r9_16 = gpu.subgroup_mma_compute %ma2_16, %mb1_16, %r9_8 : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-            %r10_16 = gpu.subgroup_mma_compute %ma2_16, %mb2_16, %r10_8 : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-            %r11_16 = gpu.subgroup_mma_compute %ma2_16, %mb3_16, %r11_8 : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-            %r12_16 = gpu.subgroup_mma_compute %ma3_16, %mb0_16, %r12_8 : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-            %r13_16 = gpu.subgroup_mma_compute %ma3_16, %mb1_16, %r13_8 : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-            %r14_16 = gpu.subgroup_mma_compute %ma3_16, %mb2_16, %r14_8 : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-            %r15_16 = gpu.subgroup_mma_compute %ma3_16, %mb3_16, %r15_8 : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-            vx.subgroup_schedule_barrier
-            %bo0_24 = arith.addi %rh32, %k1536 : index
-            %mb0_24 = gpu.subgroup_mma_load_matrix %sw[%bo0_24] {leadDimension = 64 : index} : memref<2048xf16, 3> -> !gpu.mma_matrix<8x8xf16, "BOp">
-            %bo1_24 = arith.addi %rh32, %k1544 : index
-            %mb1_24 = gpu.subgroup_mma_load_matrix %sw[%bo1_24] {leadDimension = 64 : index} : memref<2048xf16, 3> -> !gpu.mma_matrix<8x8xf16, "BOp">
-            %bo2_24 = arith.addi %rh32, %k1552 : index
-            %mb2_24 = gpu.subgroup_mma_load_matrix %sw[%bo2_24] {leadDimension = 64 : index} : memref<2048xf16, 3> -> !gpu.mma_matrix<8x8xf16, "BOp">
-            %bo3_24 = arith.addi %rh32, %k1560 : index
-            %mb3_24 = gpu.subgroup_mma_load_matrix %sw[%bo3_24] {leadDimension = 64 : index} : memref<2048xf16, 3> -> !gpu.mma_matrix<8x8xf16, "BOp">
-            vx.subgroup_schedule_barrier
-            %ao0_24 = arith.addi %th512, %k24 : index
-            %ma0_24 = gpu.subgroup_mma_load_matrix %sx[%ao0_24] {leadDimension = 32 : index} : memref<2048xf16, 3> -> !gpu.mma_matrix<8x8xf16, "AOp">
-            %ao1_24 = arith.addi %th512, %k280 : index
-            %ma1_24 = gpu.subgroup_mma_load_matrix %sx[%ao1_24] {leadDimension = 32 : index} : memref<2048xf16, 3> -> !gpu.mma_matrix<8x8xf16, "AOp">
-            %ao2_24 = arith.addi %th512, %k536 : index
-            %ma2_24 = gpu.subgroup_mma_load_matrix %sx[%ao2_24] {leadDimension = 32 : index} : memref<2048xf16, 3> -> !gpu.mma_matrix<8x8xf16, "AOp">
-            %ao3_24 = arith.addi %th512, %k792 : index
-            %ma3_24 = gpu.subgroup_mma_load_matrix %sx[%ao3_24] {leadDimension = 32 : index} : memref<2048xf16, 3> -> !gpu.mma_matrix<8x8xf16, "AOp">
-            vx.subgroup_schedule_barrier
-            %r0_24 = gpu.subgroup_mma_compute %ma0_24, %mb0_24, %r0_16 : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-            %r1_24 = gpu.subgroup_mma_compute %ma0_24, %mb1_24, %r1_16 : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-            %r2_24 = gpu.subgroup_mma_compute %ma0_24, %mb2_24, %r2_16 : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-            %r3_24 = gpu.subgroup_mma_compute %ma0_24, %mb3_24, %r3_16 : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-            %r4_24 = gpu.subgroup_mma_compute %ma1_24, %mb0_24, %r4_16 : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-            %r5_24 = gpu.subgroup_mma_compute %ma1_24, %mb1_24, %r5_16 : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-            %r6_24 = gpu.subgroup_mma_compute %ma1_24, %mb2_24, %r6_16 : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-            %r7_24 = gpu.subgroup_mma_compute %ma1_24, %mb3_24, %r7_16 : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-            %r8_24 = gpu.subgroup_mma_compute %ma2_24, %mb0_24, %r8_16 : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-            %r9_24 = gpu.subgroup_mma_compute %ma2_24, %mb1_24, %r9_16 : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-            %r10_24 = gpu.subgroup_mma_compute %ma2_24, %mb2_24, %r10_16 : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-            %r11_24 = gpu.subgroup_mma_compute %ma2_24, %mb3_24, %r11_16 : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-            %r12_24 = gpu.subgroup_mma_compute %ma3_24, %mb0_24, %r12_16 : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-            %r13_24 = gpu.subgroup_mma_compute %ma3_24, %mb1_24, %r13_16 : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-            %r14_24 = gpu.subgroup_mma_compute %ma3_24, %mb2_24, %r14_16 : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-            %r15_24 = gpu.subgroup_mma_compute %ma3_24, %mb3_24, %r15_16 : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-            scf.yield %r0_24, %r1_24, %r2_24, %r3_24, %r4_24, %r5_24, %r6_24, %r7_24, %r8_24, %r9_24, %r10_24, %r11_24, %r12_24, %r13_24, %r14_24, %r15_24 : !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">
-          }
-          %yr0 = arith.addi %tb32, %th16 : index
-          %yr1 = arith.addi %yr0, %k8 : index
-          %yr2 = arith.addi %yr0, %k16 : index
-          %yr3 = arith.addi %yr0, %k24 : index
-          %yc0 = arith.addi %rb64, %rh32 : index
-          %yc1 = arith.addi %yc0, %k8 : index
-          %yc2 = arith.addi %yc0, %k16 : index
-          %yc3 = arith.addi %yc0, %k24 : index
-          gpu.subgroup_mma_store_matrix %res#0, %y[%yr0, %yc0] {leadDimension = 0 : index} : !gpu.mma_matrix<8x8xf32, "COp">, memref<?x?xf32>
-          gpu.subgroup_mma_store_matrix %res#1, %y[%yr0, %yc1] {leadDimension = 0 : index} : !gpu.mma_matrix<8x8xf32, "COp">, memref<?x?xf32>
-          gpu.subgroup_mma_store_matrix %res#2, %y[%yr0, %yc2] {leadDimension = 0 : index} : !gpu.mma_matrix<8x8xf32, "COp">, memref<?x?xf32>
-          gpu.subgroup_mma_store_matrix %res#3, %y[%yr0, %yc3] {leadDimension = 0 : index} : !gpu.mma_matrix<8x8xf32, "COp">, memref<?x?xf32>
-          gpu.subgroup_mma_store_matrix %res#4, %y[%yr1, %yc0] {leadDimension = 0 : index} : !gpu.mma_matrix<8x8xf32, "COp">, memref<?x?xf32>
-          gpu.subgroup_mma_store_matrix %res#5, %y[%yr1, %yc1] {leadDimension = 0 : index} : !gpu.mma_matrix<8x8xf32, "COp">, memref<?x?xf32>
-          gpu.subgroup_mma_store_matrix %res#6, %y[%yr1, %yc2] {leadDimension = 0 : index} : !gpu.mma_matrix<8x8xf32, "COp">, memref<?x?xf32>
-          gpu.subgroup_mma_store_matrix %res#7, %y[%yr1, %yc3] {leadDimension = 0 : index} : !gpu.mma_matrix<8x8xf32, "COp">, memref<?x?xf32>
-          gpu.subgroup_mma_store_matrix %res#8, %y[%yr2, %yc0] {leadDimension = 0 : index} : !gpu.mma_matrix<8x8xf32, "COp">, memref<?x?xf32>
-          gpu.subgroup_mma_store_matrix %res#9, %y[%yr2, %yc1] {leadDimension = 0 : index} : !gpu.mma_matrix<8x8xf32, "COp">, memref<?x?xf32>
-          gpu.subgroup_mma_store_matrix %res#10, %y[%yr2, %yc2] {leadDimension = 0 : index} : !gpu.mma_matrix<8x8xf32, "COp">, memref<?x?xf32>
-          gpu.subgroup_mma_store_matrix %res#11, %y[%yr2, %yc3] {leadDimension = 0 : index} : !gpu.mma_matrix<8x8xf32, "COp">, memref<?x?xf32>
-          gpu.subgroup_mma_store_matrix %res#12, %y[%yr3, %yc0] {leadDimension = 0 : index} : !gpu.mma_matrix<8x8xf32, "COp">, memref<?x?xf32>
-          gpu.subgroup_mma_store_matrix %res#13, %y[%yr3, %yc1] {leadDimension = 0 : index} : !gpu.mma_matrix<8x8xf32, "COp">, memref<?x?xf32>
-          gpu.subgroup_mma_store_matrix %res#14, %y[%yr3, %yc2] {leadDimension = 0 : index} : !gpu.mma_matrix<8x8xf32, "COp">, memref<?x?xf32>
-          gpu.subgroup_mma_store_matrix %res#15, %y[%yr3, %yc3] {leadDimension = 0 : index} : !gpu.mma_matrix<8x8xf32, "COp">, memref<?x?xf32>
-          macro.yield %tb : i32
-        } };
-      }
-    }
-  }
-  return;
-}
-
-/// The product of a bf16 matrix as `pf_mm_q4_mlir`, from `expert_product.py --bf16`: each weight
-/// goes to f16 in shared memory, as each Q4_0 weight does there. For a router: its weights are
-/// below 0.4, and the f16 of a weight below 6.1e-5 is off by 3e-8 at most. Rows need not be a
-/// multiple of 64, but `y` needs the columns of whole blocks of 64 rows: the rows past the last get
-/// zeros.
-///
-/// scripts/mlir_kernels/expert_product.py --bf16 writes this function: change that script, not the
-/// MLIR.
-pkg fn pf_mm_bf16_mlir(y : &mut Tensor<f32, [?, ?], Memory::HBM>, w : &Tensor<bf16, [?], Memory::HBM>, x : &Tensor<f32, [?, ?], Memory::HBM>, list : &Tensor<i32, [?], Memory::HBM>, bases : &Tensor<i32, [?], Memory::HBM>, stride : i32, rows : i32, cols : i32, tiles : i32) -> void {
-  spawn on(Topology::Device) {
-    for rb in 0..(rows + 63) / 64 across blocks {
-      for tb in 0..(tiles + 1) / 2 across blocks {
-        let mut sw = unsafe { Tensor<f16, [2048], Memory::SMEM>::uninit() };
-        let mut sx = unsafe { Tensor<f16, [1024], Memory::SMEM>::uninit() };
-        let _d = unsafe { mlir!( threads : 128, inputs : (%sw = &mut sw : memref<2048xf16, 3>, %sx = &mut sx : memref<1024xf16, 3>, %y = y : memref<?x?xf32>, %w = w : memref<?xbf16>, %rows = rows : i32, %x = x : memref<?x?xf32>, %list = list : memref<?xi32>, %bases = bases : memref<?xi32>, %stride = stride : i32, %cols = cols : i32, %rb = rb : i32, %tb = tb : i32), returns : i32, dialects : ["arith", "memref", "scf", "gpu", "vector", "vx"], ensures : [writes_only(sw), writes_only(sx), reads_only(w), reads_only(x), reads_only(list), reads_only(bases), writes_only(y[tb * 32..tb * 32 + 32][rb * 64..rb * 64 + 64])]) {
-          %k0 = arith.constant 0 : index
-          %k1 = arith.constant 1 : index
-          %k2 = arith.constant 2 : index
-          %k4 = arith.constant 4 : index
-          %k8 = arith.constant 8 : index
-          %k12 = arith.constant 12 : index
-          %k16 = arith.constant 16 : index
-          %k24 = arith.constant 24 : index
-          %k32 = arith.constant 32 : index
-          %k64 = arith.constant 64 : index
-          %k128 = arith.constant 128 : index
-          %k192 = arith.constant 192 : index
-          %k256 = arith.constant 256 : index
-          %k264 = arith.constant 264 : index
-          %k272 = arith.constant 272 : index
-          %k280 = arith.constant 280 : index
-          %k320 = arith.constant 320 : index
-          %k384 = arith.constant 384 : index
-          %k448 = arith.constant 448 : index
-          %k512 = arith.constant 512 : index
-          %k520 = arith.constant 520 : index
-          %k528 = arith.constant 528 : index
-          %k536 = arith.constant 536 : index
-          %k576 = arith.constant 576 : index
-          %k640 = arith.constant 640 : index
-          %k704 = arith.constant 704 : index
-          %k768 = arith.constant 768 : index
-          %k832 = arith.constant 832 : index
-          %k896 = arith.constant 896 : index
-          %k960 = arith.constant 960 : index
-          %k1024 = arith.constant 1024 : index
-          %k1032 = arith.constant 1032 : index
-          %k1040 = arith.constant 1040 : index
-          %k1048 = arith.constant 1048 : index
-          %k1536 = arith.constant 1536 : index
-          %k1544 = arith.constant 1544 : index
-          %k1552 = arith.constant 1552 : index
-          %k1560 = arith.constant 1560 : index
-          %tid = gpu.thread_id x
-          %sg = arith.divui %tid, %k32 : index
-          %l = arith.remui %tid, %k32 : index
-          %th = arith.divui %sg, %k2 : index
-          %rh = arith.remui %sg, %k2 : index
-          %rbi = arith.index_cast %rb : i32 to index
-          %tbi = arith.index_cast %tb : i32 to index
-          %stridei = arith.index_cast %stride : i32 to index
-          %colsi = arith.index_cast %cols : i32 to index
-          %G = arith.divui %colsi, %k32 : index
-          %WPR = arith.divui %colsi, %k8 : index
-          %tbb = arith.muli %tbi, %k2 : index
-          %base32 = memref.load %bases[%tbb] : memref<?xi32>
-          %zi = arith.constant 0 : i32
-          %bok = arith.cmpi sge, %base32, %zi : i32
-          %basec = arith.maxsi %base32, %zi : i32
-          %base = arith.index_cast %basec : i32 to index
-          %Gl = arith.select %bok, %G, %k0 : index
-          %sg16 = arith.muli %sg, %k16 : index
-          %l2 = arith.divui %l, %k2 : index
-          %kh = arith.remui %l, %k2 : index
-          %rl = arith.addi %sg16, %l2 : index
-          %rb64 = arith.muli %rbi, %k64 : index
-          %r = arith.addi %rb64, %rl : index
-          %bs = arith.muli %base, %stridei : index
-          %row = arith.addi %bs, %r : index
-          %rowsi = arith.index_cast %rows : i32 to index
-          %rok = arith.cmpi ult, %r, %rowsi : index
-          %rowc = arith.select %rok, %row, %k0 : index
-          %rw = arith.muli %rowc, %colsi : index
-          %kh16 = arith.muli %kh, %k16 : index
-          %wbase = arith.addi %rw, %kh16 : index
-          %hz = arith.constant dense<0.0> : vector<4xf16>
-          %kh1024 = arith.muli %kh, %k1024 : index
-          %swd = arith.addi %kh1024, %rl : index
-          %sg8 = arith.muli %sg, %k8 : index
-          %l4 = arith.divui %l, %k4 : index
-          %lm4 = arith.remui %l, %k4 : index
-          %tl = arith.addi %sg8, %l4 : index
-          %cl = arith.muli %lm4, %k8 : index
-          %tb32 = arith.muli %tbi, %k32 : index
-          %li = arith.addi %tb32, %tl : index
-          %from32 = memref.load %list[%li] : memref<?xi32>
-          %live = arith.cmpi sge, %from32, %zi : i32
-          %fromc = arith.maxsi %from32, %zi : i32
-          %from = arith.index_cast %fromc : i32 to index
-          %tl32 = arith.muli %tl, %k32 : index
-          %sxd = arith.addi %tl32, %cl : index
-          %sxd4 = arith.addi %sxd, %k4 : index
-          %shl = arith.constant dense<[0, 4, 8, 12]> : vector<4xi32>
-          %shh = arith.constant dense<[16, 20, 24, 28]> : vector<4xi32>
-          %m15 = arith.constant dense<15> : vector<4xi32>
-          %vz = arith.constant dense<0.0> : vector<4xf32>
-          %m8 = arith.constant -8.0 : f16
-          %zf = arith.constant 0.0 : f32
-          %z = gpu.subgroup_mma_constant_matrix %zf : !gpu.mma_matrix<8x8xf32, "COp">
-          %th512 = arith.muli %th, %k512 : index
-          %th16 = arith.muli %th, %k16 : index
-          %rh32 = arith.muli %rh, %k32 : index
-          %tf0 = arith.addi %tb32, %th16 : index
-          %tf1 = arith.addi %tf0, %k8 : index
-          %from_t0 = memref.load %list[%tf0] : memref<?xi32>
-          %busy0 = arith.cmpi sge, %from_t0, %zi : i32
-          %from_t1 = memref.load %list[%tf1] : memref<?xi32>
-          %busy1 = arith.cmpi sge, %from_t1, %zi : i32
-          %res:8 = scf.for %g = %k0 to %Gl step %k1 iter_args(%a0 = %z, %a1 = %z, %a2 = %z, %a3 = %z, %a4 = %z, %a5 = %z, %a6 = %z, %a7 = %z) -> (!gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">) {
-            %g32w = arith.muli %g, %k32 : index
-            %wa = arith.addi %wbase, %g32w : index
-            %wa00 = arith.addi %wa, %k0 : index
-            %b00 = vector.load %w[%wa00] {alignment = 8} : memref<?xbf16>, vector<4xbf16>
-            %we00 = arith.extf %b00 : vector<4xbf16> to vector<4xf32>
-            %t00 = arith.truncf %we00 : vector<4xf32> to vector<4xf16>
-            %d00 = arith.select %rok, %t00, %hz : vector<4xf16>
-            %wa01 = arith.addi %wa, %k4 : index
-            %b01 = vector.load %w[%wa01] {alignment = 8} : memref<?xbf16>, vector<4xbf16>
-            %we01 = arith.extf %b01 : vector<4xbf16> to vector<4xf32>
-            %t01 = arith.truncf %we01 : vector<4xf32> to vector<4xf16>
-            %d01 = arith.select %rok, %t01, %hz : vector<4xf16>
-            %wa10 = arith.addi %wa, %k8 : index
-            %b10 = vector.load %w[%wa10] {alignment = 8} : memref<?xbf16>, vector<4xbf16>
-            %we10 = arith.extf %b10 : vector<4xbf16> to vector<4xf32>
-            %t10 = arith.truncf %we10 : vector<4xf32> to vector<4xf16>
-            %d10 = arith.select %rok, %t10, %hz : vector<4xf16>
-            %wa11 = arith.addi %wa, %k12 : index
-            %b11 = vector.load %w[%wa11] {alignment = 8} : memref<?xbf16>, vector<4xbf16>
-            %we11 = arith.extf %b11 : vector<4xbf16> to vector<4xf32>
-            %t11 = arith.truncf %we11 : vector<4xf32> to vector<4xf16>
-            %d11 = arith.select %rok, %t11, %hz : vector<4xf16>
-            %g32 = arith.muli %g, %k32 : index
-            %xc = arith.addi %g32, %cl : index
-            %xc4 = arith.addi %xc, %k4 : index
-            %x0r = vector.load %x[%from, %xc] {alignment = 16} : memref<?x?xf32>, vector<4xf32>
-            %x1r = vector.load %x[%from, %xc4] {alignment = 16} : memref<?x?xf32>, vector<4xf32>
-            %x0 = arith.select %live, %x0r, %vz : vector<4xf32>
-            %x1 = arith.select %live, %x1r, %vz : vector<4xf32>
-            %h0 = arith.truncf %x0 : vector<4xf32> to vector<4xf16>
-            %h1 = arith.truncf %x1 : vector<4xf32> to vector<4xf16>
-            gpu.barrier
-            %e0 = vector.extract %d00[0] : f16 from vector<4xf16>
-            memref.store %e0, %sw[%swd] : memref<2048xf16, 3>
-            %e1 = vector.extract %d00[1] : f16 from vector<4xf16>
-            %o1 = arith.addi %swd, %k64 : index
-            memref.store %e1, %sw[%o1] : memref<2048xf16, 3>
-            %e2 = vector.extract %d00[2] : f16 from vector<4xf16>
-            %o2 = arith.addi %swd, %k128 : index
-            memref.store %e2, %sw[%o2] : memref<2048xf16, 3>
-            %e3 = vector.extract %d00[3] : f16 from vector<4xf16>
-            %o3 = arith.addi %swd, %k192 : index
-            memref.store %e3, %sw[%o3] : memref<2048xf16, 3>
-            %e4 = vector.extract %d01[0] : f16 from vector<4xf16>
-            %o4 = arith.addi %swd, %k256 : index
-            memref.store %e4, %sw[%o4] : memref<2048xf16, 3>
-            %e5 = vector.extract %d01[1] : f16 from vector<4xf16>
-            %o5 = arith.addi %swd, %k320 : index
-            memref.store %e5, %sw[%o5] : memref<2048xf16, 3>
-            %e6 = vector.extract %d01[2] : f16 from vector<4xf16>
-            %o6 = arith.addi %swd, %k384 : index
-            memref.store %e6, %sw[%o6] : memref<2048xf16, 3>
-            %e7 = vector.extract %d01[3] : f16 from vector<4xf16>
-            %o7 = arith.addi %swd, %k448 : index
-            memref.store %e7, %sw[%o7] : memref<2048xf16, 3>
-            %e8 = vector.extract %d10[0] : f16 from vector<4xf16>
-            %o8 = arith.addi %swd, %k512 : index
-            memref.store %e8, %sw[%o8] : memref<2048xf16, 3>
-            %e9 = vector.extract %d10[1] : f16 from vector<4xf16>
-            %o9 = arith.addi %swd, %k576 : index
-            memref.store %e9, %sw[%o9] : memref<2048xf16, 3>
-            %e10 = vector.extract %d10[2] : f16 from vector<4xf16>
-            %o10 = arith.addi %swd, %k640 : index
-            memref.store %e10, %sw[%o10] : memref<2048xf16, 3>
-            %e11 = vector.extract %d10[3] : f16 from vector<4xf16>
-            %o11 = arith.addi %swd, %k704 : index
-            memref.store %e11, %sw[%o11] : memref<2048xf16, 3>
-            %e12 = vector.extract %d11[0] : f16 from vector<4xf16>
-            %o12 = arith.addi %swd, %k768 : index
-            memref.store %e12, %sw[%o12] : memref<2048xf16, 3>
-            %e13 = vector.extract %d11[1] : f16 from vector<4xf16>
-            %o13 = arith.addi %swd, %k832 : index
-            memref.store %e13, %sw[%o13] : memref<2048xf16, 3>
-            %e14 = vector.extract %d11[2] : f16 from vector<4xf16>
-            %o14 = arith.addi %swd, %k896 : index
-            memref.store %e14, %sw[%o14] : memref<2048xf16, 3>
-            %e15 = vector.extract %d11[3] : f16 from vector<4xf16>
-            %o15 = arith.addi %swd, %k960 : index
-            memref.store %e15, %sw[%o15] : memref<2048xf16, 3>
-            vector.store %h0, %sx[%sxd] {alignment = 8} : memref<1024xf16, 3>, vector<4xf16>
-            vector.store %h1, %sx[%sxd4] {alignment = 8} : memref<1024xf16, 3>, vector<4xf16>
-            gpu.barrier
-            %mm:8 = scf.if %busy1 -> (!gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">) {
-              vx.subgroup_schedule_barrier
-              %bo0_0f = arith.addi %rh32, %k0 : index
-              %mb0_0f = gpu.subgroup_mma_load_matrix %sw[%bo0_0f] {leadDimension = 64 : index} : memref<2048xf16, 3> -> !gpu.mma_matrix<8x8xf16, "BOp">
-              %bo1_0f = arith.addi %rh32, %k8 : index
-              %mb1_0f = gpu.subgroup_mma_load_matrix %sw[%bo1_0f] {leadDimension = 64 : index} : memref<2048xf16, 3> -> !gpu.mma_matrix<8x8xf16, "BOp">
-              %bo2_0f = arith.addi %rh32, %k16 : index
-              %mb2_0f = gpu.subgroup_mma_load_matrix %sw[%bo2_0f] {leadDimension = 64 : index} : memref<2048xf16, 3> -> !gpu.mma_matrix<8x8xf16, "BOp">
-              %bo3_0f = arith.addi %rh32, %k24 : index
-              %mb3_0f = gpu.subgroup_mma_load_matrix %sw[%bo3_0f] {leadDimension = 64 : index} : memref<2048xf16, 3> -> !gpu.mma_matrix<8x8xf16, "BOp">
-              vx.subgroup_schedule_barrier
-              %ao0_0f = arith.addi %th512, %k0 : index
-              %ma0_0f = gpu.subgroup_mma_load_matrix %sx[%ao0_0f] {leadDimension = 32 : index} : memref<1024xf16, 3> -> !gpu.mma_matrix<8x8xf16, "AOp">
-              %ao1_0f = arith.addi %th512, %k256 : index
-              %ma1_0f = gpu.subgroup_mma_load_matrix %sx[%ao1_0f] {leadDimension = 32 : index} : memref<1024xf16, 3> -> !gpu.mma_matrix<8x8xf16, "AOp">
-              vx.subgroup_schedule_barrier
-              %r0_0f = gpu.subgroup_mma_compute %ma0_0f, %mb0_0f, %a0 : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-              %r1_0f = gpu.subgroup_mma_compute %ma0_0f, %mb1_0f, %a1 : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-              %r2_0f = gpu.subgroup_mma_compute %ma0_0f, %mb2_0f, %a2 : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-              %r3_0f = gpu.subgroup_mma_compute %ma0_0f, %mb3_0f, %a3 : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-              %r4_0f = gpu.subgroup_mma_compute %ma1_0f, %mb0_0f, %a4 : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-              %r5_0f = gpu.subgroup_mma_compute %ma1_0f, %mb1_0f, %a5 : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-              %r6_0f = gpu.subgroup_mma_compute %ma1_0f, %mb2_0f, %a6 : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-              %r7_0f = gpu.subgroup_mma_compute %ma1_0f, %mb3_0f, %a7 : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-              vx.subgroup_schedule_barrier
-              %bo0_8f = arith.addi %rh32, %k512 : index
-              %mb0_8f = gpu.subgroup_mma_load_matrix %sw[%bo0_8f] {leadDimension = 64 : index} : memref<2048xf16, 3> -> !gpu.mma_matrix<8x8xf16, "BOp">
-              %bo1_8f = arith.addi %rh32, %k520 : index
-              %mb1_8f = gpu.subgroup_mma_load_matrix %sw[%bo1_8f] {leadDimension = 64 : index} : memref<2048xf16, 3> -> !gpu.mma_matrix<8x8xf16, "BOp">
-              %bo2_8f = arith.addi %rh32, %k528 : index
-              %mb2_8f = gpu.subgroup_mma_load_matrix %sw[%bo2_8f] {leadDimension = 64 : index} : memref<2048xf16, 3> -> !gpu.mma_matrix<8x8xf16, "BOp">
-              %bo3_8f = arith.addi %rh32, %k536 : index
-              %mb3_8f = gpu.subgroup_mma_load_matrix %sw[%bo3_8f] {leadDimension = 64 : index} : memref<2048xf16, 3> -> !gpu.mma_matrix<8x8xf16, "BOp">
-              vx.subgroup_schedule_barrier
-              %ao0_8f = arith.addi %th512, %k8 : index
-              %ma0_8f = gpu.subgroup_mma_load_matrix %sx[%ao0_8f] {leadDimension = 32 : index} : memref<1024xf16, 3> -> !gpu.mma_matrix<8x8xf16, "AOp">
-              %ao1_8f = arith.addi %th512, %k264 : index
-              %ma1_8f = gpu.subgroup_mma_load_matrix %sx[%ao1_8f] {leadDimension = 32 : index} : memref<1024xf16, 3> -> !gpu.mma_matrix<8x8xf16, "AOp">
-              vx.subgroup_schedule_barrier
-              %r0_8f = gpu.subgroup_mma_compute %ma0_8f, %mb0_8f, %r0_0f : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-              %r1_8f = gpu.subgroup_mma_compute %ma0_8f, %mb1_8f, %r1_0f : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-              %r2_8f = gpu.subgroup_mma_compute %ma0_8f, %mb2_8f, %r2_0f : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-              %r3_8f = gpu.subgroup_mma_compute %ma0_8f, %mb3_8f, %r3_0f : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-              %r4_8f = gpu.subgroup_mma_compute %ma1_8f, %mb0_8f, %r4_0f : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-              %r5_8f = gpu.subgroup_mma_compute %ma1_8f, %mb1_8f, %r5_0f : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-              %r6_8f = gpu.subgroup_mma_compute %ma1_8f, %mb2_8f, %r6_0f : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-              %r7_8f = gpu.subgroup_mma_compute %ma1_8f, %mb3_8f, %r7_0f : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-              vx.subgroup_schedule_barrier
-              %bo0_16f = arith.addi %rh32, %k1024 : index
-              %mb0_16f = gpu.subgroup_mma_load_matrix %sw[%bo0_16f] {leadDimension = 64 : index} : memref<2048xf16, 3> -> !gpu.mma_matrix<8x8xf16, "BOp">
-              %bo1_16f = arith.addi %rh32, %k1032 : index
-              %mb1_16f = gpu.subgroup_mma_load_matrix %sw[%bo1_16f] {leadDimension = 64 : index} : memref<2048xf16, 3> -> !gpu.mma_matrix<8x8xf16, "BOp">
-              %bo2_16f = arith.addi %rh32, %k1040 : index
-              %mb2_16f = gpu.subgroup_mma_load_matrix %sw[%bo2_16f] {leadDimension = 64 : index} : memref<2048xf16, 3> -> !gpu.mma_matrix<8x8xf16, "BOp">
-              %bo3_16f = arith.addi %rh32, %k1048 : index
-              %mb3_16f = gpu.subgroup_mma_load_matrix %sw[%bo3_16f] {leadDimension = 64 : index} : memref<2048xf16, 3> -> !gpu.mma_matrix<8x8xf16, "BOp">
-              vx.subgroup_schedule_barrier
-              %ao0_16f = arith.addi %th512, %k16 : index
-              %ma0_16f = gpu.subgroup_mma_load_matrix %sx[%ao0_16f] {leadDimension = 32 : index} : memref<1024xf16, 3> -> !gpu.mma_matrix<8x8xf16, "AOp">
-              %ao1_16f = arith.addi %th512, %k272 : index
-              %ma1_16f = gpu.subgroup_mma_load_matrix %sx[%ao1_16f] {leadDimension = 32 : index} : memref<1024xf16, 3> -> !gpu.mma_matrix<8x8xf16, "AOp">
-              vx.subgroup_schedule_barrier
-              %r0_16f = gpu.subgroup_mma_compute %ma0_16f, %mb0_16f, %r0_8f : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-              %r1_16f = gpu.subgroup_mma_compute %ma0_16f, %mb1_16f, %r1_8f : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-              %r2_16f = gpu.subgroup_mma_compute %ma0_16f, %mb2_16f, %r2_8f : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-              %r3_16f = gpu.subgroup_mma_compute %ma0_16f, %mb3_16f, %r3_8f : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-              %r4_16f = gpu.subgroup_mma_compute %ma1_16f, %mb0_16f, %r4_8f : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-              %r5_16f = gpu.subgroup_mma_compute %ma1_16f, %mb1_16f, %r5_8f : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-              %r6_16f = gpu.subgroup_mma_compute %ma1_16f, %mb2_16f, %r6_8f : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-              %r7_16f = gpu.subgroup_mma_compute %ma1_16f, %mb3_16f, %r7_8f : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-              vx.subgroup_schedule_barrier
-              %bo0_24f = arith.addi %rh32, %k1536 : index
-              %mb0_24f = gpu.subgroup_mma_load_matrix %sw[%bo0_24f] {leadDimension = 64 : index} : memref<2048xf16, 3> -> !gpu.mma_matrix<8x8xf16, "BOp">
-              %bo1_24f = arith.addi %rh32, %k1544 : index
-              %mb1_24f = gpu.subgroup_mma_load_matrix %sw[%bo1_24f] {leadDimension = 64 : index} : memref<2048xf16, 3> -> !gpu.mma_matrix<8x8xf16, "BOp">
-              %bo2_24f = arith.addi %rh32, %k1552 : index
-              %mb2_24f = gpu.subgroup_mma_load_matrix %sw[%bo2_24f] {leadDimension = 64 : index} : memref<2048xf16, 3> -> !gpu.mma_matrix<8x8xf16, "BOp">
-              %bo3_24f = arith.addi %rh32, %k1560 : index
-              %mb3_24f = gpu.subgroup_mma_load_matrix %sw[%bo3_24f] {leadDimension = 64 : index} : memref<2048xf16, 3> -> !gpu.mma_matrix<8x8xf16, "BOp">
-              vx.subgroup_schedule_barrier
-              %ao0_24f = arith.addi %th512, %k24 : index
-              %ma0_24f = gpu.subgroup_mma_load_matrix %sx[%ao0_24f] {leadDimension = 32 : index} : memref<1024xf16, 3> -> !gpu.mma_matrix<8x8xf16, "AOp">
-              %ao1_24f = arith.addi %th512, %k280 : index
-              %ma1_24f = gpu.subgroup_mma_load_matrix %sx[%ao1_24f] {leadDimension = 32 : index} : memref<1024xf16, 3> -> !gpu.mma_matrix<8x8xf16, "AOp">
-              vx.subgroup_schedule_barrier
-              %r0_24f = gpu.subgroup_mma_compute %ma0_24f, %mb0_24f, %r0_16f : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-              %r1_24f = gpu.subgroup_mma_compute %ma0_24f, %mb1_24f, %r1_16f : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-              %r2_24f = gpu.subgroup_mma_compute %ma0_24f, %mb2_24f, %r2_16f : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-              %r3_24f = gpu.subgroup_mma_compute %ma0_24f, %mb3_24f, %r3_16f : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-              %r4_24f = gpu.subgroup_mma_compute %ma1_24f, %mb0_24f, %r4_16f : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-              %r5_24f = gpu.subgroup_mma_compute %ma1_24f, %mb1_24f, %r5_16f : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-              %r6_24f = gpu.subgroup_mma_compute %ma1_24f, %mb2_24f, %r6_16f : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-              %r7_24f = gpu.subgroup_mma_compute %ma1_24f, %mb3_24f, %r7_16f : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-              scf.yield %r0_24f, %r1_24f, %r2_24f, %r3_24f, %r4_24f, %r5_24f, %r6_24f, %r7_24f : !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">
-            } else {
-              %mh:8 = scf.if %busy0 -> (!gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">) {
-                vx.subgroup_schedule_barrier
-                %bo0_0h = arith.addi %rh32, %k0 : index
-                %mb0_0h = gpu.subgroup_mma_load_matrix %sw[%bo0_0h] {leadDimension = 64 : index} : memref<2048xf16, 3> -> !gpu.mma_matrix<8x8xf16, "BOp">
-                %bo1_0h = arith.addi %rh32, %k8 : index
-                %mb1_0h = gpu.subgroup_mma_load_matrix %sw[%bo1_0h] {leadDimension = 64 : index} : memref<2048xf16, 3> -> !gpu.mma_matrix<8x8xf16, "BOp">
-                %bo2_0h = arith.addi %rh32, %k16 : index
-                %mb2_0h = gpu.subgroup_mma_load_matrix %sw[%bo2_0h] {leadDimension = 64 : index} : memref<2048xf16, 3> -> !gpu.mma_matrix<8x8xf16, "BOp">
-                %bo3_0h = arith.addi %rh32, %k24 : index
-                %mb3_0h = gpu.subgroup_mma_load_matrix %sw[%bo3_0h] {leadDimension = 64 : index} : memref<2048xf16, 3> -> !gpu.mma_matrix<8x8xf16, "BOp">
-                vx.subgroup_schedule_barrier
-                %ao0_0h = arith.addi %th512, %k0 : index
-                %ma0_0h = gpu.subgroup_mma_load_matrix %sx[%ao0_0h] {leadDimension = 32 : index} : memref<1024xf16, 3> -> !gpu.mma_matrix<8x8xf16, "AOp">
-                vx.subgroup_schedule_barrier
-                %r0_0h = gpu.subgroup_mma_compute %ma0_0h, %mb0_0h, %a0 : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-                %r1_0h = gpu.subgroup_mma_compute %ma0_0h, %mb1_0h, %a1 : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-                %r2_0h = gpu.subgroup_mma_compute %ma0_0h, %mb2_0h, %a2 : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-                %r3_0h = gpu.subgroup_mma_compute %ma0_0h, %mb3_0h, %a3 : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-                vx.subgroup_schedule_barrier
-                %bo0_8h = arith.addi %rh32, %k512 : index
-                %mb0_8h = gpu.subgroup_mma_load_matrix %sw[%bo0_8h] {leadDimension = 64 : index} : memref<2048xf16, 3> -> !gpu.mma_matrix<8x8xf16, "BOp">
-                %bo1_8h = arith.addi %rh32, %k520 : index
-                %mb1_8h = gpu.subgroup_mma_load_matrix %sw[%bo1_8h] {leadDimension = 64 : index} : memref<2048xf16, 3> -> !gpu.mma_matrix<8x8xf16, "BOp">
-                %bo2_8h = arith.addi %rh32, %k528 : index
-                %mb2_8h = gpu.subgroup_mma_load_matrix %sw[%bo2_8h] {leadDimension = 64 : index} : memref<2048xf16, 3> -> !gpu.mma_matrix<8x8xf16, "BOp">
-                %bo3_8h = arith.addi %rh32, %k536 : index
-                %mb3_8h = gpu.subgroup_mma_load_matrix %sw[%bo3_8h] {leadDimension = 64 : index} : memref<2048xf16, 3> -> !gpu.mma_matrix<8x8xf16, "BOp">
-                vx.subgroup_schedule_barrier
-                %ao0_8h = arith.addi %th512, %k8 : index
-                %ma0_8h = gpu.subgroup_mma_load_matrix %sx[%ao0_8h] {leadDimension = 32 : index} : memref<1024xf16, 3> -> !gpu.mma_matrix<8x8xf16, "AOp">
-                vx.subgroup_schedule_barrier
-                %r0_8h = gpu.subgroup_mma_compute %ma0_8h, %mb0_8h, %r0_0h : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-                %r1_8h = gpu.subgroup_mma_compute %ma0_8h, %mb1_8h, %r1_0h : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-                %r2_8h = gpu.subgroup_mma_compute %ma0_8h, %mb2_8h, %r2_0h : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-                %r3_8h = gpu.subgroup_mma_compute %ma0_8h, %mb3_8h, %r3_0h : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-                vx.subgroup_schedule_barrier
-                %bo0_16h = arith.addi %rh32, %k1024 : index
-                %mb0_16h = gpu.subgroup_mma_load_matrix %sw[%bo0_16h] {leadDimension = 64 : index} : memref<2048xf16, 3> -> !gpu.mma_matrix<8x8xf16, "BOp">
-                %bo1_16h = arith.addi %rh32, %k1032 : index
-                %mb1_16h = gpu.subgroup_mma_load_matrix %sw[%bo1_16h] {leadDimension = 64 : index} : memref<2048xf16, 3> -> !gpu.mma_matrix<8x8xf16, "BOp">
-                %bo2_16h = arith.addi %rh32, %k1040 : index
-                %mb2_16h = gpu.subgroup_mma_load_matrix %sw[%bo2_16h] {leadDimension = 64 : index} : memref<2048xf16, 3> -> !gpu.mma_matrix<8x8xf16, "BOp">
-                %bo3_16h = arith.addi %rh32, %k1048 : index
-                %mb3_16h = gpu.subgroup_mma_load_matrix %sw[%bo3_16h] {leadDimension = 64 : index} : memref<2048xf16, 3> -> !gpu.mma_matrix<8x8xf16, "BOp">
-                vx.subgroup_schedule_barrier
-                %ao0_16h = arith.addi %th512, %k16 : index
-                %ma0_16h = gpu.subgroup_mma_load_matrix %sx[%ao0_16h] {leadDimension = 32 : index} : memref<1024xf16, 3> -> !gpu.mma_matrix<8x8xf16, "AOp">
-                vx.subgroup_schedule_barrier
-                %r0_16h = gpu.subgroup_mma_compute %ma0_16h, %mb0_16h, %r0_8h : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-                %r1_16h = gpu.subgroup_mma_compute %ma0_16h, %mb1_16h, %r1_8h : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-                %r2_16h = gpu.subgroup_mma_compute %ma0_16h, %mb2_16h, %r2_8h : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-                %r3_16h = gpu.subgroup_mma_compute %ma0_16h, %mb3_16h, %r3_8h : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-                vx.subgroup_schedule_barrier
-                %bo0_24h = arith.addi %rh32, %k1536 : index
-                %mb0_24h = gpu.subgroup_mma_load_matrix %sw[%bo0_24h] {leadDimension = 64 : index} : memref<2048xf16, 3> -> !gpu.mma_matrix<8x8xf16, "BOp">
-                %bo1_24h = arith.addi %rh32, %k1544 : index
-                %mb1_24h = gpu.subgroup_mma_load_matrix %sw[%bo1_24h] {leadDimension = 64 : index} : memref<2048xf16, 3> -> !gpu.mma_matrix<8x8xf16, "BOp">
-                %bo2_24h = arith.addi %rh32, %k1552 : index
-                %mb2_24h = gpu.subgroup_mma_load_matrix %sw[%bo2_24h] {leadDimension = 64 : index} : memref<2048xf16, 3> -> !gpu.mma_matrix<8x8xf16, "BOp">
-                %bo3_24h = arith.addi %rh32, %k1560 : index
-                %mb3_24h = gpu.subgroup_mma_load_matrix %sw[%bo3_24h] {leadDimension = 64 : index} : memref<2048xf16, 3> -> !gpu.mma_matrix<8x8xf16, "BOp">
-                vx.subgroup_schedule_barrier
-                %ao0_24h = arith.addi %th512, %k24 : index
-                %ma0_24h = gpu.subgroup_mma_load_matrix %sx[%ao0_24h] {leadDimension = 32 : index} : memref<1024xf16, 3> -> !gpu.mma_matrix<8x8xf16, "AOp">
-                vx.subgroup_schedule_barrier
-                %r0_24h = gpu.subgroup_mma_compute %ma0_24h, %mb0_24h, %r0_16h : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-                %r1_24h = gpu.subgroup_mma_compute %ma0_24h, %mb1_24h, %r1_16h : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-                %r2_24h = gpu.subgroup_mma_compute %ma0_24h, %mb2_24h, %r2_16h : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-                %r3_24h = gpu.subgroup_mma_compute %ma0_24h, %mb3_24h, %r3_16h : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-                scf.yield %r0_24h, %r1_24h, %r2_24h, %r3_24h, %a4, %a5, %a6, %a7 : !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">
-              } else {
-                scf.yield %a0, %a1, %a2, %a3, %a4, %a5, %a6, %a7 : !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">
-              }
-              scf.yield %mh#0, %mh#1, %mh#2, %mh#3, %mh#4, %mh#5, %mh#6, %mh#7 : !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">
-            }
-            scf.yield %mm#0, %mm#1, %mm#2, %mm#3, %mm#4, %mm#5, %mm#6, %mm#7 : !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">, !gpu.mma_matrix<8x8xf32, "COp">
-          }
-          %yr0 = arith.addi %tb32, %th16 : index
-          %yr1 = arith.addi %yr0, %k8 : index
-          %yc0 = arith.addi %rb64, %rh32 : index
-          %yc1 = arith.addi %yc0, %k8 : index
-          %yc2 = arith.addi %yc0, %k16 : index
-          %yc3 = arith.addi %yc0, %k24 : index
-          gpu.subgroup_mma_store_matrix %res#0, %y[%yr0, %yc0] {leadDimension = 0 : index} : !gpu.mma_matrix<8x8xf32, "COp">, memref<?x?xf32>
-          gpu.subgroup_mma_store_matrix %res#1, %y[%yr0, %yc1] {leadDimension = 0 : index} : !gpu.mma_matrix<8x8xf32, "COp">, memref<?x?xf32>
-          gpu.subgroup_mma_store_matrix %res#2, %y[%yr0, %yc2] {leadDimension = 0 : index} : !gpu.mma_matrix<8x8xf32, "COp">, memref<?x?xf32>
-          gpu.subgroup_mma_store_matrix %res#3, %y[%yr0, %yc3] {leadDimension = 0 : index} : !gpu.mma_matrix<8x8xf32, "COp">, memref<?x?xf32>
-          gpu.subgroup_mma_store_matrix %res#4, %y[%yr1, %yc0] {leadDimension = 0 : index} : !gpu.mma_matrix<8x8xf32, "COp">, memref<?x?xf32>
-          gpu.subgroup_mma_store_matrix %res#5, %y[%yr1, %yc1] {leadDimension = 0 : index} : !gpu.mma_matrix<8x8xf32, "COp">, memref<?x?xf32>
-          gpu.subgroup_mma_store_matrix %res#6, %y[%yr1, %yc2] {leadDimension = 0 : index} : !gpu.mma_matrix<8x8xf32, "COp">, memref<?x?xf32>
-          gpu.subgroup_mma_store_matrix %res#7, %y[%yr1, %yc3] {leadDimension = 0 : index} : !gpu.mma_matrix<8x8xf32, "COp">, memref<?x?xf32>
-          macro.yield %tb : i32
-        } };
-      }
-    }
-  }
-  return;
-}
-
 /// The product of a Q4_0 matrix, in the format of `nn_matvec_q4`: a weight is (code - 8) times
 /// the f16 scale of its 32 columns. The weights go to shared memory as [column][row], and the
 /// inputs as [token][column], so that the lanes of a subgroup write consecutive words, and the
 /// matmul gives [token][row].
-fn pf_mm_q4(y : &mut Tensor<f32, [?, ?], Memory::HBM>, w : &Tensor<u32, [?], Memory::HBM>, scales : &Tensor<f16, [?], Memory::HBM>, x : &Tensor<f32, [?, ?], Memory::HBM>, list : &Tensor<i32, [?], Memory::HBM>, bases : &Tensor<i32, [?], Memory::HBM>, stride : i32, bias : &Tensor<bf16, [?], Memory::HBM>, use_bias : bool, add : bool, rows : i32, cols : i32, tiles : i32) -> void {
-  if !use_bias && !add {
-    if rows % 64 == 0 {
-      pf_mm_q4_mlir(y, w, scales, x, list, bases, stride, rows, cols, tiles);
-    } else {
-      pf_mm_q4_set(y, w, scales, x, list, bases, stride, rows, cols, tiles);
-    }
-    return;
-  }
+fn pf_mm_q4(
+  y: &mut Tensor<f32, [?, ?], Memory::HBM>,
+  w: &Tensor<u32, [?], Memory::HBM>,
+  scales: &Tensor<f16, [?], Memory::HBM>,
+  x: &Tensor<f32, [?, ?], Memory::HBM>,
+  list: &Tensor<i32, [?], Memory::HBM>,
+  bases: &Tensor<i32, [?], Memory::HBM>,
+  stride: i32,
+  bias: &Tensor<bf16, [?], Memory::HBM>,
+  use_bias: bool,
+  add: bool,
+  rows: i32,
+  cols: i32,
+  tiles: i32
+) -> void {
   assert(cols % 32 == 0 && tiles > 0 && list.len() >= tiles * 16 && bases.len() >= tiles, "pf_mm_q4: cols must be a multiple of 32, and list and bases need the tiles");
   let words = cols / 8;
   let groups = cols / 32;
@@ -1687,7 +550,20 @@ fn pf_mm_q4(y : &mut Tensor<f32, [?, ?], Memory::HBM>, w : &Tensor<u32, [?], Mem
 }
 
 /// The product of `m`, with the kernel for its dtype.
-pkg fn pf_mm(y : &mut Tensor<f32, [?, ?], Memory::HBM>, m : &WeightMatrix, x : &Tensor<f32, [?, ?], Memory::HBM>, list : &Tensor<i32, [?], Memory::HBM>, bases : &Tensor<i32, [?], Memory::HBM>, stride : i32, bias : &Tensor<bf16, [?], Memory::HBM>, use_bias : bool, add : bool, rows : i32, cols : i32, tiles : i32) -> void {
+pkg fn pf_mm(
+  y: &mut Tensor<f32, [?, ?], Memory::HBM>,
+  m: &WeightMatrix,
+  x: &Tensor<f32, [?, ?], Memory::HBM>,
+  list: &Tensor<i32, [?], Memory::HBM>,
+  bases: &Tensor<i32, [?], Memory::HBM>,
+  stride: i32,
+  bias: &Tensor<bf16, [?], Memory::HBM>,
+  use_bias: bool,
+  add: bool,
+  rows: i32,
+  cols: i32,
+  tiles: i32
+) -> void {
   if m.dtype == U4 {
     pf_mm_q4(y, &m.codes, &m.group_scales, x, list, bases, stride, bias, use_bias, add, rows, cols, tiles);
   } else if m.dtype == F8E4M3 {
@@ -1701,7 +577,13 @@ pkg fn pf_mm(y : &mut Tensor<f32, [?, ?], Memory::HBM>, m : &WeightMatrix, x : &
 // ------------------------------------------------------------------ the other kernels ---
 
 /// x[t] = row tokens[t] of `table`, for t below n.
-pkg fn pf_embed(x : &mut Tensor<f32, [?, ?], Memory::HBM>, table : &Tensor<bf16, [?], Memory::HBM>, tokens : &Tensor<i32, [?], Memory::HBM>, n : i32, dim : i32) -> void {
+pkg fn pf_embed(
+  x: &mut Tensor<f32, [?, ?], Memory::HBM>,
+  table: &Tensor<bf16, [?], Memory::HBM>,
+  tokens: &Tensor<i32, [?], Memory::HBM>,
+  n: i32,
+  dim: i32
+) -> void {
   let rows = table.len() / dim;
   spawn on(Topology::Device) {
     for t in 0..n across blocks {
@@ -1721,7 +603,14 @@ pkg fn pf_embed(x : &mut Tensor<f32, [?, ?], Memory::HBM>, table : &Tensor<bf16,
 }
 
 /// y[t] = the RMSNorm of x[t] times w, as `nn_rms_norm`, for t below n.
-fn pf_rms_norm(y : &mut Tensor<f32, [?, ?], Memory::HBM>, x : &Tensor<f32, [?, ?], Memory::HBM>, w : &Tensor<bf16, [?], Memory::HBM>, n : i32, dim : i32, eps : f32) -> void {
+fn pf_rms_norm(
+  y: &mut Tensor<f32, [?, ?], Memory::HBM>,
+  x: &Tensor<f32, [?, ?], Memory::HBM>,
+  w: &Tensor<bf16, [?], Memory::HBM>,
+  n: i32,
+  dim: i32,
+  eps: f32
+) -> void {
   spawn on(Topology::Device) {
     for t in 0..n across blocks {
       let mut part = unsafe { Tensor<f32, [1024], Memory::SMEM>::uninit() };
@@ -1751,7 +640,14 @@ fn pf_rms_norm(y : &mut Tensor<f32, [?, ?], Memory::HBM>, x : &Tensor<f32, [?, ?
 
 /// x[t] += y[t], and then y[t] = the RMSNorm of the new x[t] times w, for t below n: the sum of
 /// the residual and a product, and the norm of the next part of the layer, in one pass.
-fn pf_add_rms_norm(x : &mut Tensor<f32, [?, ?], Memory::HBM>, y : &mut Tensor<f32, [?, ?], Memory::HBM>, w : &Tensor<bf16, [?], Memory::HBM>, n : i32, dim : i32, eps : f32) -> void {
+fn pf_add_rms_norm(
+  x: &mut Tensor<f32, [?, ?], Memory::HBM>,
+  y: &mut Tensor<f32, [?, ?], Memory::HBM>,
+  w: &Tensor<bf16, [?], Memory::HBM>,
+  n: i32,
+  dim: i32,
+  eps: f32
+) -> void {
   spawn on(Topology::Device) {
     for t in 0..n across blocks {
       let mut part = unsafe { Tensor<f32, [1024], Memory::SMEM>::uninit() };
@@ -1784,7 +680,19 @@ fn pf_add_rms_norm(x : &mut Tensor<f32, [?, ?], Memory::HBM>, y : &mut Tensor<f3
 
 /// RoPE for the tokens of the chunk, as `nn_rope_and_store`: token t is at position start + t.
 /// The heads of q, k and v are one after another in qkv[t].
-fn pf_rope_and_store(q_out : &mut Tensor<f32, [?, ?, ?], Memory::HBM>, k_cache : &mut Tensor<f16, [?, ?, ?], Memory::HBM>, v_cache : &mut Tensor<f16, [?, ?, ?], Memory::HBM>, qkv : &Tensor<f32, [?, ?], Memory::HBM>, cos : &Tensor<f32, [?, ?], Memory::HBM>, sin : &Tensor<f32, [?, ?], Memory::HBM>, start : i32, n : i32, q_heads : i32, kv_heads : i32, head_dim : i32) -> void {
+fn pf_rope_and_store(
+  q_out: &mut Tensor<f32, [?, ?, ?], Memory::HBM>,
+  k_cache: &mut Tensor<f16, [?, ?, ?], Memory::HBM>,
+  v_cache: &mut Tensor<f16, [?, ?, ?], Memory::HBM>,
+  qkv: &Tensor<f32, [?, ?], Memory::HBM>,
+  cos: &Tensor<f32, [?, ?], Memory::HBM>,
+  sin: &Tensor<f32, [?, ?], Memory::HBM>,
+  start: i32,
+  n: i32,
+  q_heads: i32,
+  kv_heads: i32,
+  head_dim: i32
+) -> void {
   assert(start + n <= k_cache.extent(0) && start + n <= cos.extent(0), "pf_rope_and_store: the chunk goes past the end of the KV cache");
   let half = head_dim / 2;
   spawn on(Topology::Device) {
@@ -1819,7 +727,22 @@ fn pf_rope_and_store(q_out : &mut Tensor<f32, [?, ?, ?], Memory::HBM>, k_cache :
 }
 
 /// As `pf_rope_and_store`, after the RMSNorm of each head of q and k, as `nn_norm_rope_and_store`.
-fn pf_norm_rope_and_store(q_out : &mut Tensor<f32, [?, ?, ?], Memory::HBM>, k_cache : &mut Tensor<f16, [?, ?, ?], Memory::HBM>, v_cache : &mut Tensor<f16, [?, ?, ?], Memory::HBM>, qkv : &Tensor<f32, [?, ?], Memory::HBM>, q_norm : &Tensor<bf16, [?], Memory::HBM>, k_norm : &Tensor<bf16, [?], Memory::HBM>, cos : &Tensor<f32, [?, ?], Memory::HBM>, sin : &Tensor<f32, [?, ?], Memory::HBM>, start : i32, n : i32, q_heads : i32, kv_heads : i32, head_dim : i32, eps : f32) -> void {
+fn pf_norm_rope_and_store(
+  q_out: &mut Tensor<f32, [?, ?, ?], Memory::HBM>,
+  k_cache: &mut Tensor<f16, [?, ?, ?], Memory::HBM>,
+  v_cache: &mut Tensor<f16, [?, ?, ?], Memory::HBM>,
+  qkv: &Tensor<f32, [?, ?], Memory::HBM>,
+  q_norm: &Tensor<bf16, [?], Memory::HBM>,
+  k_norm: &Tensor<bf16, [?], Memory::HBM>,
+  cos: &Tensor<f32, [?, ?], Memory::HBM>,
+  sin: &Tensor<f32, [?, ?], Memory::HBM>,
+  start: i32,
+  n: i32,
+  q_heads: i32,
+  kv_heads: i32,
+  head_dim: i32,
+  eps: f32
+) -> void {
   assert(start + n <= k_cache.extent(0) && start + n <= cos.extent(0), "pf_norm_rope_and_store: the chunk goes past the end of the KV cache");
   let half = head_dim / 2;
   spawn on(Topology::Device) {
@@ -1874,7 +797,16 @@ fn pf_norm_rope_and_store(q_out : &mut Tensor<f32, [?, ?, ?], Memory::HBM>, k_ca
 /// does four tokens, the 32 rows of their query heads, against 128 positions, as a matmul of f16
 /// tiles with the sums in registers. It skips the positions that none of the four tokens sees,
 /// and the tokens after n, and writes zeros there.
-fn pf_scores(scores : &mut Tensor<f32, [?, ?], Memory::HBM>, q : &Tensor<f32, [?, ?, ?], Memory::HBM>, k_cache : &Tensor<f16, [?, ?, ?], Memory::HBM>, first : i32, start : i32, n : i32, group : i32, head_dim : i32) -> void {
+fn pf_scores(
+  scores: &mut Tensor<f32, [?, ?], Memory::HBM>,
+  q: &Tensor<f32, [?, ?, ?], Memory::HBM>,
+  k_cache: &Tensor<f16, [?, ?, ?], Memory::HBM>,
+  first: i32,
+  start: i32,
+  n: i32,
+  group: i32,
+  head_dim: i32
+) -> void {
   assert(group <= 8 && head_dim <= 128, "pf_scores: at most 8 query heads for each key-value head, and head_dim at most 128");
   let kv_heads = scores.extent(0) / 1024;
   let end = start + n;
@@ -1886,9 +818,15 @@ fn pf_scores(scores : &mut Tensor<f32, [?, ?], Memory::HBM>, q : &Tensor<f32, [?
     for g in 0..kv_heads across blocks {
       for tb in 0..32 across blocks {
         for pb in 0..(end + 127) / 128 across blocks {
-          let mut sk = unsafe { Tensor<f16, [4, 32, 32], Memory::SMEM>::uninit() };
-          let mut sq = unsafe { Tensor<f32, [1, 32, 32], Memory::SMEM>::uninit() };
-          let mut acc = unsafe { Tensor<f32, [4, 32, 32], Memory::SMEM>::uninit() };
+          let mut sk = unsafe {
+            Tensor<f16, [4, 32, 32], Memory::SMEM>::uninit()
+          };
+          let mut sq = unsafe {
+            Tensor<f32, [1, 32, 32], Memory::SMEM>::uninit()
+          };
+          let mut acc = unsafe {
+            Tensor<f32, [4, 32, 32], Memory::SMEM>::uninit()
+          };
           for sg in 0..4 across subgroups {
             lanes::fill(&mut acc[sg], 0.0);
           }
@@ -1938,7 +876,14 @@ fn pf_scores(scores : &mut Tensor<f32, [?, ?], Memory::HBM>, q : &Tensor<f32, [?
 /// get 0, so that `pf_weigh_values` can read them. One pass finds the largest score and the sum of
 /// the exponentials, and a second writes the weights. The blocks are those of ATTENTION_TOKENS
 /// tokens, so that the row of a token is known to fit an i32; those from n on do nothing.
-fn pf_softmax(probs : &mut Tensor<f32, [?, ?], Memory::HBM>, scores : &Tensor<f32, [?, ?], Memory::HBM>, start : i32, n : i32, group : i32, width : i32) -> void {
+fn pf_softmax(
+  probs: &mut Tensor<f32, [?, ?], Memory::HBM>,
+  scores: &Tensor<f32, [?, ?], Memory::HBM>,
+  start: i32,
+  n: i32,
+  group: i32,
+  width: i32
+) -> void {
   let kv_heads = scores.extent(0) / 1024;
   assert(scores.extent(1) >= width && probs.extent(1) >= width && width >= start + n, "pf_softmax: `scores` and `probs` need `width` positions");
   spawn on(Topology::Device) {
@@ -2005,16 +950,31 @@ fn pf_softmax(probs : &mut Tensor<f32, [?, ?], Memory::HBM>, scores : &Tensor<f3
 /// slice. Token t is at position start + t. A block does the 32 rows of four tokens, for all the
 /// values of a head, as a matmul of f16 tiles with the sums in registers. It reads the weights
 /// below `width`, so those after start + t must be 0, as `pf_softmax` leaves them.
-fn pf_weigh_values(out : &mut Tensor<f32, [?, ?], Memory::HBM>, probs : &Tensor<f32, [?, ?], Memory::HBM>, v_cache : &Tensor<f16, [?, ?, ?], Memory::HBM>, start : i32, n : i32, group : i32, head_dim : i32, width : i32) -> void {
+fn pf_weigh_values(
+  out: &mut Tensor<f32, [?, ?], Memory::HBM>,
+  probs: &Tensor<f32, [?, ?], Memory::HBM>,
+  v_cache: &Tensor<f16, [?, ?, ?], Memory::HBM>,
+  start: i32,
+  n: i32,
+  group: i32,
+  head_dim: i32,
+  width: i32
+) -> void {
   let kv_heads = probs.extent(0) / 1024;
   let end = start + n;
   assert(probs.extent(1) >= width && width >= end && head_dim <= 128 && out.extent(1) == 128 && out.extent(0) == probs.extent(0) && n <= ATTENTION_TOKENS, "pf_weigh_values: `probs` needs `width` positions, `out` the rows of `probs` of 128 values, and n at most ATTENTION_TOKENS");
   spawn on(Topology::Device) {
     for g in 0..kv_heads across blocks {
       for tb in 0..32 across blocks {
-        let mut sv = unsafe { Tensor<f16, [4, 32, 32], Memory::SMEM>::uninit() };
-        let mut sp = unsafe { Tensor<f32, [1, 32, 32], Memory::SMEM>::uninit() };
-        let mut acc = unsafe { Tensor<f32, [4, 32, 32], Memory::SMEM>::uninit() };
+        let mut sv = unsafe {
+          Tensor<f16, [4, 32, 32], Memory::SMEM>::uninit()
+        };
+        let mut sp = unsafe {
+          Tensor<f32, [1, 32, 32], Memory::SMEM>::uninit()
+        };
+        let mut acc = unsafe {
+          Tensor<f32, [4, 32, 32], Memory::SMEM>::uninit()
+        };
         for sg in 0..4 across subgroups {
           lanes::fill(&mut acc[sg], 0.0);
         }
@@ -2057,275 +1017,92 @@ fn pf_weigh_values(out : &mut Tensor<f32, [?, ?], Memory::HBM>, probs : &Tensor<
   return;
 }
 
-/// att[t][h * 128 + d] = attention of query head h of token t (at position start + t) over the
-/// positions up to start + t, for t below n. A threadgroup does 8 tokens of one query head, in steps of
-/// 64 positions, as llama.cpp's kernel_flash_attn_ext. The caches are [position, kv_heads, 128] f16,
-/// with a multiple of 64 positions. K and V go from the cache straight into simdgroup matrices, K
-/// transposed; Q (as f16), the scores, the weights (as f16) and the sums of the 8 tokens are in
-/// shared memory. The softmax is online, in all the lanes of a subgroup.
-///
-/// The design is that of llama.cpp (ggml/src/ggml-metal/kernels/fa_common.metal), MIT License,
-/// Copyright (c) 2023-2026 The ggml authors.
-///
-/// scripts/mlir_kernels/flash_attention.py writes this function: change that script, not the MLIR.
-fn pf_flash_attention(att : &mut Tensor<f32, [?, ?], Memory::HBM>, q : &Tensor<f32, [?, ?, ?], Memory::HBM>, k_cache : &Tensor<f16, [?, ?, ?], Memory::HBM>, v_cache : &Tensor<f16, [?, ?, ?], Memory::HBM>, start : i32, n : i32, q_heads : i32, group : i32, scale : f32) -> void {
-  assert(q.extent(2) == 128 && k_cache.extent(2) == 128 && k_cache.extent(0) % 64 == 0 && start + n <= k_cache.extent(0), "pf_flash_attention: head_dim 128, and a KV cache of a multiple of 64 positions");
+/// Portable causal attention for head_dim = 128 across NVIDIA and Apple GPUs.
+/// Block (t, h) is one 32-lane warp for token t (at position start + t) and query head h.
+/// Lane l owns dimensions 4*l..4*l+3 and runs online softmax in chunks of 32 positions.
+fn pf_flash_attention(
+  att: &mut Tensor<f32, [?, ?], Memory::HBM>,
+  q: &Tensor<f32, [?, ?, ?], Memory::HBM>,
+  k_cache: &Tensor<f16, [?, ?, ?], Memory::HBM>,
+  v_cache: &Tensor<f16, [?, ?, ?], Memory::HBM>,
+  start: i32,
+  n: i32,
+  q_heads: i32,
+  group: i32,
+  scale: f32
+) -> void {
+  assert(q.extent(2) == 128 && k_cache.extent(2) == 128 && start + n <= k_cache.extent(0), "pf_flash_attention: head_dim 128, and a KV cache with start + n positions");
   spawn on(Topology::Device) {
-    for qb in 0..(n + 7) / 8 across blocks {
+    for t in 0..n across blocks {
       for h in 0..q_heads across blocks {
-        let mut sq = unsafe { Tensor<f16, [1024], Memory::SMEM>::uninit() };
-        let mut so = unsafe { Tensor<f32, [1024], Memory::SMEM>::uninit() };
-        let mut ss = unsafe { Tensor<f32, [512], Memory::SMEM>::uninit() };
-        let mut sp = unsafe { Tensor<f16, [512], Memory::SMEM>::uninit() };
-        let _d = unsafe { mlir!( threads : 128, inputs : (%sq = &mut sq : memref<1024xf16, 3>, %so = &mut so : memref<1024xf32, 3>, %ss = &mut ss : memref<512xf32, 3>, %sp = &mut sp : memref<512xf16, 3>, %att = att : memref<?x?xf32>, %q = q : memref<?x?x?xf32>, %k3 = k_cache : memref<?x?x?xf16>, %v3 = v_cache : memref<?x?x?xf16>, %start = start : i32, %n = n : i32, %group = group : i32, %scale = scale : f32, %qb = qb : i32, %h = h : i32), returns : i32, dialects : ["arith", "memref", "scf", "gpu", "vector", "math"], ensures : [writes_only(sq), writes_only(so), writes_only(ss), writes_only(sp), reads_only(q), reads_only(k_cache), reads_only(v_cache), writes_only(att[qb * 8..qb * 8 + 8][h * 128..h * 128 + 128])]) {
-          %c0 = arith.constant 0 : index
-          %c1 = arith.constant 1 : index
-          %c2 = arith.constant 2 : index
-          %c4 = arith.constant 4 : index
-          %c8 = arith.constant 8 : index
-          %c16 = arith.constant 16 : index
-          %c32 = arith.constant 32 : index
-          %c64 = arith.constant 64 : index
-          %c128 = arith.constant 128 : index
-          %c512 = arith.constant 512 : index
-          %tid = gpu.thread_id x
-          %sg = arith.divui %tid, %c32 : index
-          %l = arith.remui %tid, %c32 : index
-          %qbi = arith.index_cast %qb : i32 to index
-          %hi = arith.index_cast %h : i32 to index
-          %ni = arith.index_cast %n : i32 to index
-          %starti = arith.index_cast %start : i32 to index
-          %groupi = arith.index_cast %group : i32 to index
-          %g = arith.divui %hi, %groupi : index
-          %g128 = arith.muli %g, %c128 : index
-          %P = memref.dim %k3, %c0 : memref<?x?x?xf16>
-          %KH = memref.dim %k3, %c1 : memref<?x?x?xf16>
-          %Wd = arith.muli %KH, %c128 : index
-          %k = memref.reinterpret_cast %k3 to offset: [0], sizes: [%P, %Wd], strides: [%Wd, 1] : memref<?x?x?xf16> to memref<?x?xf16, strided<[?, 1]>>
-          %v = memref.reinterpret_cast %v3 to offset: [0], sizes: [%P, %Wd], strides: [%Wd, 1] : memref<?x?x?xf16> to memref<?x?xf16, strided<[?, 1]>>
-          %t0 = arith.muli %qbi, %c8 : index
-          %qj = arith.divui %tid, %c16 : index
-          %qm = arith.remui %tid, %c16 : index
-          %qc = arith.muli %qm, %c8 : index
-          %qc4 = arith.addi %qc, %c4 : index
-          %qt = arith.addi %t0, %qj : index
-          %nm1 = arith.subi %ni, %c1 : index
-          %qtc = arith.minui %qt, %nm1 : index
-          %qlive = arith.cmpi ult, %qt, %ni : index
-          %vz4 = arith.constant dense<0.0> : vector<4xf32>
-          %q0r = vector.load %q[%qtc, %hi, %qc] {alignment = 16} : memref<?x?x?xf32>, vector<4xf32>
-          %q1r = vector.load %q[%qtc, %hi, %qc4] {alignment = 16} : memref<?x?x?xf32>, vector<4xf32>
-          %q0 = arith.select %qlive, %q0r, %vz4 : vector<4xf32>
-          %q1 = arith.select %qlive, %q1r, %vz4 : vector<4xf32>
-          %q0h = arith.truncf %q0 : vector<4xf32> to vector<4xf16>
-          %q1h = arith.truncf %q1 : vector<4xf32> to vector<4xf16>
-          %sqo = arith.muli %qj, %c128 : index
-          %sqa = arith.addi %sqo, %qc : index
-          %sqb = arith.addi %sqa, %c4 : index
-          vector.store %q0h, %sq[%sqa] : memref<1024xf16, 3>, vector<4xf16>
-          vector.store %q1h, %sq[%sqb] : memref<1024xf16, 3>, vector<4xf16>
-          vector.store %vz4, %so[%sqa] : memref<1024xf32, 3>, vector<4xf32>
-          vector.store %vz4, %so[%sqb] : memref<1024xf32, 3>, vector<4xf32>
-          gpu.barrier
-          %tl = arith.addi %t0, %c8 : index
-          %tlc = arith.minui %tl, %ni : index
-          %lastq = arith.subi %tlc, %c1 : index
-          %lastp = arith.addi %starti, %lastq : index
-          %nblk0 = arith.divui %lastp, %c64 : index
-          %nblk = arith.addi %nblk0, %c1 : index
-          %j0 = arith.addi %sg, %c0 : index
-          %j1 = arith.addi %sg, %c4 : index
-          %qt0 = arith.addi %t0, %j0 : index
-          %qp0 = arith.addi %starti, %qt0 : index
-          %qt1 = arith.addi %t0, %j1 : index
-          %qp1 = arith.addi %starti, %qt1 : index
-          %neg = arith.constant -3.0e38 : f32
-          %zero = arith.constant 0.0 : f32
-          %l2 = arith.muli %l, %c2 : index
-          %l4 = arith.muli %l, %c4 : index
-          %zacc = gpu.subgroup_mma_constant_matrix %zero : !gpu.mma_matrix<8x8xf32, "COp">
-          %st:4 = scf.for %kb = %c0 to %nblk step %c1 iter_args(%M0 = %neg, %S0 = %zero, %M1 = %neg, %S1 = %zero) -> (f32, f32, f32, f32) {
-            %p0 = arith.muli %kb, %c64 : index
-            %kc0a = arith.muli %sg, %c8 : index
-            %kc0 = arith.addi %kc0a, %c0 : index
-            %kp0 = arith.addi %p0, %kc0 : index
-            %qk0 = scf.for %i = %c0 to %c16 step %c1 iter_args(%a = %zacc) -> (!gpu.mma_matrix<8x8xf32, "COp">) {
-              %d0 = arith.muli %i, %c8 : index
-              %mq = gpu.subgroup_mma_load_matrix %sq[%d0] {leadDimension = 128 : index} : memref<1024xf16, 3> -> !gpu.mma_matrix<8x8xf16, "AOp">
-              %kd = arith.addi %g128, %d0 : index
-              %mk = gpu.subgroup_mma_load_matrix %k[%kp0, %kd] {leadDimension = 0 : index, transpose} : memref<?x?xf16, strided<[?, 1]>> -> !gpu.mma_matrix<8x8xf16, "BOp">
-              %a2 = gpu.subgroup_mma_compute %mq, %mk, %a : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-              scf.yield %a2 : !gpu.mma_matrix<8x8xf32, "COp">
+        for s in 0..1 across subgroups {
+          for l in 0..32 across lanes(32) {
+            let g = h / group;
+            let d = 4 * l;
+            let pos = start + t;
+            let q0 = q[t][h][d] * scale;
+            let q1 = q[t][h][d + 1] * scale;
+            let q2 = q[t][h][d + 2] * scale;
+            let q3 = q[t][h][d + 3] * scale;
+            let mut big : f32 = -3.0e38;
+            let mut total : f32 = 0.0;
+            let mut o0 : f32 = 0.0;
+            let mut o1 : f32 = 0.0;
+            let mut o2 : f32 = 0.0;
+            let mut o3 : f32 = 0.0;
+            let chunks = (pos + 32) / 32;
+            let mut c = 0;
+            while c < chunks {
+              let r0 = c * 32;
+              let mut mine : f32 = -3.0e38;
+              for r in 0..32 {
+                let row = r0 + r;
+                let mut kept = row;
+                if row > pos {
+                  kept = pos;
+                }
+                let k0 = half4_at(k_cache, kept, g, d, 0);
+                let k1 = half4_at(k_cache, kept, g, d, 1);
+                let k2 = half4_at(k_cache, kept, g, d, 2);
+                let k3 = half4_at(k_cache, kept, g, d, 3);
+                let mut score = simd_sum((k0 * q0 + k1 * q1) + (k2 * q2 + k3 * q3));
+                if row > pos {
+                  score = -3.0e38;
+                }
+                if r == l {
+                  mine = score;
+                }
+              }
+              let top = big.max(simd_max(mine));
+              let shrink = (big - top).fast_exp();
+              let p = (mine - top).fast_exp();
+              total = total * shrink + simd_sum(p);
+              o0 = o0 * shrink;
+              o1 = o1 * shrink;
+              o2 = o2 * shrink;
+              o3 = o3 * shrink;
+              for r in 0..32 {
+                let row = r0 + r;
+                let mut kept = row;
+                if row > pos {
+                  kept = pos;
+                }
+                let pr = simd_value(p, r);
+                o0 = o0 + half4_at(v_cache, kept, g, d, 0) * pr;
+                o1 = o1 + half4_at(v_cache, kept, g, d, 1) * pr;
+                o2 = o2 + half4_at(v_cache, kept, g, d, 2) * pr;
+                o3 = o3 + half4_at(v_cache, kept, g, d, 3) * pr;
+              }
+              big = top;
+              c = c + 1;
             }
-            gpu.subgroup_mma_store_matrix %qk0, %ss[%kc0] {leadDimension = 64 : index} : !gpu.mma_matrix<8x8xf32, "COp">, memref<512xf32, 3>
-            %kc1a = arith.muli %sg, %c8 : index
-            %kc1 = arith.addi %kc1a, %c32 : index
-            %kp1 = arith.addi %p0, %kc1 : index
-            %qk1 = scf.for %i = %c0 to %c16 step %c1 iter_args(%a = %zacc) -> (!gpu.mma_matrix<8x8xf32, "COp">) {
-              %d0 = arith.muli %i, %c8 : index
-              %mq = gpu.subgroup_mma_load_matrix %sq[%d0] {leadDimension = 128 : index} : memref<1024xf16, 3> -> !gpu.mma_matrix<8x8xf16, "AOp">
-              %kd = arith.addi %g128, %d0 : index
-              %mk = gpu.subgroup_mma_load_matrix %k[%kp1, %kd] {leadDimension = 0 : index, transpose} : memref<?x?xf16, strided<[?, 1]>> -> !gpu.mma_matrix<8x8xf16, "BOp">
-              %a2 = gpu.subgroup_mma_compute %mq, %mk, %a : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-              scf.yield %a2 : !gpu.mma_matrix<8x8xf32, "COp">
-            }
-            gpu.subgroup_mma_store_matrix %qk1, %ss[%kc1] {leadDimension = 64 : index} : !gpu.mma_matrix<8x8xf32, "COp">, memref<512xf32, 3>
-            gpu.barrier
-            %r0 = arith.muli %j0, %c64 : index
-            %ia0 = arith.addi %r0, %l2 : index
-            %ib0 = arith.addi %ia0, %c1 : index
-            %sa0r = memref.load %ss[%ia0] : memref<512xf32, 3>
-            %sb0r = memref.load %ss[%ib0] : memref<512xf32, 3>
-            %sa0s = arith.mulf %sa0r, %scale : f32
-            %sb0s = arith.mulf %sb0r, %scale : f32
-            %pa0 = arith.addi %p0, %l2 : index
-            %pb0 = arith.addi %pa0, %c1 : index
-            %oka0 = arith.cmpi ule, %pa0, %qp0 : index
-            %okb0 = arith.cmpi ule, %pb0, %qp0 : index
-            %sa0 = arith.select %oka0, %sa0s, %neg : f32
-            %sb0 = arith.select %okb0, %sb0s, %neg : f32
-            %mx0 = arith.maxnumf %sa0, %sb0 : f32
-            %bm0 = gpu.subgroup_reduce maxnumf %mx0 : (f32) -> f32
-            %Mn0 = arith.maxnumf %M0, %bm0 : f32
-            %dm0 = arith.subf %M0, %Mn0 : f32
-            %ms0 = math.exp %dm0 : f32
-            %ea0 = arith.subf %sa0, %Mn0 : f32
-            %eb0 = arith.subf %sb0, %Mn0 : f32
-            %xa0 = math.exp %ea0 : f32
-            %xb0 = math.exp %eb0 : f32
-            %xs0 = arith.addf %xa0, %xb0 : f32
-            %bs0 = gpu.subgroup_reduce add %xs0 : (f32) -> f32
-            %Ss0 = arith.mulf %S0, %ms0 : f32
-            %Sn0 = arith.addf %Ss0, %bs0 : f32
-            %ha0 = arith.truncf %xa0 : f32 to f16
-            %hb0 = arith.truncf %xb0 : f32 to f16
-            memref.store %ha0, %sp[%ia0] : memref<512xf16, 3>
-            memref.store %hb0, %sp[%ib0] : memref<512xf16, 3>
-            %or0 = arith.muli %j0, %c128 : index
-            %oi0 = arith.addi %or0, %l4 : index
-            %ov0 = vector.load %so[%oi0] : memref<1024xf32, 3>, vector<4xf32>
-            %msv0 = vector.broadcast %ms0 : f32 to vector<4xf32>
-            %ow0 = arith.mulf %ov0, %msv0 : vector<4xf32>
-            vector.store %ow0, %so[%oi0] : memref<1024xf32, 3>, vector<4xf32>
-            %r1 = arith.muli %j1, %c64 : index
-            %ia1 = arith.addi %r1, %l2 : index
-            %ib1 = arith.addi %ia1, %c1 : index
-            %sa1r = memref.load %ss[%ia1] : memref<512xf32, 3>
-            %sb1r = memref.load %ss[%ib1] : memref<512xf32, 3>
-            %sa1s = arith.mulf %sa1r, %scale : f32
-            %sb1s = arith.mulf %sb1r, %scale : f32
-            %pa1 = arith.addi %p0, %l2 : index
-            %pb1 = arith.addi %pa1, %c1 : index
-            %oka1 = arith.cmpi ule, %pa1, %qp1 : index
-            %okb1 = arith.cmpi ule, %pb1, %qp1 : index
-            %sa1 = arith.select %oka1, %sa1s, %neg : f32
-            %sb1 = arith.select %okb1, %sb1s, %neg : f32
-            %mx1 = arith.maxnumf %sa1, %sb1 : f32
-            %bm1 = gpu.subgroup_reduce maxnumf %mx1 : (f32) -> f32
-            %Mn1 = arith.maxnumf %M1, %bm1 : f32
-            %dm1 = arith.subf %M1, %Mn1 : f32
-            %ms1 = math.exp %dm1 : f32
-            %ea1 = arith.subf %sa1, %Mn1 : f32
-            %eb1 = arith.subf %sb1, %Mn1 : f32
-            %xa1 = math.exp %ea1 : f32
-            %xb1 = math.exp %eb1 : f32
-            %xs1 = arith.addf %xa1, %xb1 : f32
-            %bs1 = gpu.subgroup_reduce add %xs1 : (f32) -> f32
-            %Ss1 = arith.mulf %S1, %ms1 : f32
-            %Sn1 = arith.addf %Ss1, %bs1 : f32
-            %ha1 = arith.truncf %xa1 : f32 to f16
-            %hb1 = arith.truncf %xb1 : f32 to f16
-            memref.store %ha1, %sp[%ia1] : memref<512xf16, 3>
-            memref.store %hb1, %sp[%ib1] : memref<512xf16, 3>
-            %or1 = arith.muli %j1, %c128 : index
-            %oi1 = arith.addi %or1, %l4 : index
-            %ov1 = vector.load %so[%oi1] : memref<1024xf32, 3>, vector<4xf32>
-            %msv1 = vector.broadcast %ms1 : f32 to vector<4xf32>
-            %ow1 = arith.mulf %ov1, %msv1 : vector<4xf32>
-            vector.store %ow1, %so[%oi1] : memref<1024xf32, 3>, vector<4xf32>
-            gpu.barrier
-            %dv0a = arith.muli %sg, %c8 : index
-            %dv0 = arith.addi %dv0a, %c0 : index
-            %o0i = gpu.subgroup_mma_load_matrix %so[%dv0] {leadDimension = 128 : index} : memref<1024xf32, 3> -> !gpu.mma_matrix<8x8xf32, "COp">
-            %vd0 = arith.addi %g128, %dv0 : index
-            %o0 = scf.for %kk = %c0 to %c8 step %c1 iter_args(%o = %o0i) -> (!gpu.mma_matrix<8x8xf32, "COp">) {
-              %k8 = arith.muli %kk, %c8 : index
-              %mp = gpu.subgroup_mma_load_matrix %sp[%k8] {leadDimension = 64 : index} : memref<512xf16, 3> -> !gpu.mma_matrix<8x8xf16, "AOp">
-              %vp = arith.addi %p0, %k8 : index
-              %mv = gpu.subgroup_mma_load_matrix %v[%vp, %vd0] {leadDimension = 0 : index} : memref<?x?xf16, strided<[?, 1]>> -> !gpu.mma_matrix<8x8xf16, "BOp">
-              %onx = gpu.subgroup_mma_compute %mp, %mv, %o : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-              scf.yield %onx : !gpu.mma_matrix<8x8xf32, "COp">
-            }
-            gpu.subgroup_mma_store_matrix %o0, %so[%dv0] {leadDimension = 128 : index} : !gpu.mma_matrix<8x8xf32, "COp">, memref<1024xf32, 3>
-            %dv1a = arith.muli %sg, %c8 : index
-            %dv1 = arith.addi %dv1a, %c32 : index
-            %o1i = gpu.subgroup_mma_load_matrix %so[%dv1] {leadDimension = 128 : index} : memref<1024xf32, 3> -> !gpu.mma_matrix<8x8xf32, "COp">
-            %vd1 = arith.addi %g128, %dv1 : index
-            %o1 = scf.for %kk = %c0 to %c8 step %c1 iter_args(%o = %o1i) -> (!gpu.mma_matrix<8x8xf32, "COp">) {
-              %k8 = arith.muli %kk, %c8 : index
-              %mp = gpu.subgroup_mma_load_matrix %sp[%k8] {leadDimension = 64 : index} : memref<512xf16, 3> -> !gpu.mma_matrix<8x8xf16, "AOp">
-              %vp = arith.addi %p0, %k8 : index
-              %mv = gpu.subgroup_mma_load_matrix %v[%vp, %vd1] {leadDimension = 0 : index} : memref<?x?xf16, strided<[?, 1]>> -> !gpu.mma_matrix<8x8xf16, "BOp">
-              %onx = gpu.subgroup_mma_compute %mp, %mv, %o : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-              scf.yield %onx : !gpu.mma_matrix<8x8xf32, "COp">
-            }
-            gpu.subgroup_mma_store_matrix %o1, %so[%dv1] {leadDimension = 128 : index} : !gpu.mma_matrix<8x8xf32, "COp">, memref<1024xf32, 3>
-            %dv2a = arith.muli %sg, %c8 : index
-            %dv2 = arith.addi %dv2a, %c64 : index
-            %o2i = gpu.subgroup_mma_load_matrix %so[%dv2] {leadDimension = 128 : index} : memref<1024xf32, 3> -> !gpu.mma_matrix<8x8xf32, "COp">
-            %vd2 = arith.addi %g128, %dv2 : index
-            %o2 = scf.for %kk = %c0 to %c8 step %c1 iter_args(%o = %o2i) -> (!gpu.mma_matrix<8x8xf32, "COp">) {
-              %k8 = arith.muli %kk, %c8 : index
-              %mp = gpu.subgroup_mma_load_matrix %sp[%k8] {leadDimension = 64 : index} : memref<512xf16, 3> -> !gpu.mma_matrix<8x8xf16, "AOp">
-              %vp = arith.addi %p0, %k8 : index
-              %mv = gpu.subgroup_mma_load_matrix %v[%vp, %vd2] {leadDimension = 0 : index} : memref<?x?xf16, strided<[?, 1]>> -> !gpu.mma_matrix<8x8xf16, "BOp">
-              %onx = gpu.subgroup_mma_compute %mp, %mv, %o : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-              scf.yield %onx : !gpu.mma_matrix<8x8xf32, "COp">
-            }
-            gpu.subgroup_mma_store_matrix %o2, %so[%dv2] {leadDimension = 128 : index} : !gpu.mma_matrix<8x8xf32, "COp">, memref<1024xf32, 3>
-            %dv3a = arith.muli %sg, %c8 : index
-            %dv3b = arith.constant 96 : index
-            %dv3 = arith.addi %dv3a, %dv3b : index
-            %o3i = gpu.subgroup_mma_load_matrix %so[%dv3] {leadDimension = 128 : index} : memref<1024xf32, 3> -> !gpu.mma_matrix<8x8xf32, "COp">
-            %vd3 = arith.addi %g128, %dv3 : index
-            %o3 = scf.for %kk = %c0 to %c8 step %c1 iter_args(%o = %o3i) -> (!gpu.mma_matrix<8x8xf32, "COp">) {
-              %k8 = arith.muli %kk, %c8 : index
-              %mp = gpu.subgroup_mma_load_matrix %sp[%k8] {leadDimension = 64 : index} : memref<512xf16, 3> -> !gpu.mma_matrix<8x8xf16, "AOp">
-              %vp = arith.addi %p0, %k8 : index
-              %mv = gpu.subgroup_mma_load_matrix %v[%vp, %vd3] {leadDimension = 0 : index} : memref<?x?xf16, strided<[?, 1]>> -> !gpu.mma_matrix<8x8xf16, "BOp">
-              %onx = gpu.subgroup_mma_compute %mp, %mv, %o : !gpu.mma_matrix<8x8xf16, "AOp">, !gpu.mma_matrix<8x8xf16, "BOp"> -> !gpu.mma_matrix<8x8xf32, "COp">
-              scf.yield %onx : !gpu.mma_matrix<8x8xf32, "COp">
-            }
-            gpu.subgroup_mma_store_matrix %o3, %so[%dv3] {leadDimension = 128 : index} : !gpu.mma_matrix<8x8xf32, "COp">, memref<1024xf32, 3>
-            gpu.barrier
-            scf.yield %Mn0, %Sn0, %Mn1, %Sn1 : f32, f32, f32, f32
+            let inv = 1.0 / total;
+            att[t][h * 128 + d] = o0 * inv;
+            att[t][h * 128 + d + 1] = o1 * inv;
+            att[t][h * 128 + d + 2] = o2 * inv;
+            att[t][h * 128 + d + 3] = o3 * inv;
           }
-          %h128 = arith.muli %hi, %c128 : index
-          %one = arith.constant 1.0 : f32
-          %inv0 = arith.divf %one, %st#1 : f32
-          %iv0 = vector.broadcast %inv0 : f32 to vector<4xf32>
-          %fr0 = arith.muli %j0, %c128 : index
-          %fi0 = arith.addi %fr0, %l4 : index
-          %fv0 = vector.load %so[%fi0] : memref<1024xf32, 3>, vector<4xf32>
-          %fw0 = arith.mulf %fv0, %iv0 : vector<4xf32>
-          %live0 = arith.cmpi ult, %qt0, %ni : index
-          %ac0 = arith.addi %h128, %l4 : index
-          scf.if %live0 {
-            vector.store %fw0, %att[%qt0, %ac0] {alignment = 16} : memref<?x?xf32>, vector<4xf32>
-          }
-          %inv1 = arith.divf %one, %st#3 : f32
-          %iv1 = vector.broadcast %inv1 : f32 to vector<4xf32>
-          %fr1 = arith.muli %j1, %c128 : index
-          %fi1 = arith.addi %fr1, %l4 : index
-          %fv1 = vector.load %so[%fi1] : memref<1024xf32, 3>, vector<4xf32>
-          %fw1 = arith.mulf %fv1, %iv1 : vector<4xf32>
-          %live1 = arith.cmpi ult, %qt1, %ni : index
-          %ac1 = arith.addi %h128, %l4 : index
-          scf.if %live1 {
-            vector.store %fw1, %att[%qt1, %ac1] {alignment = 16} : memref<?x?xf32>, vector<4xf32>
-          }
-          macro.yield %qb : i32
-        } };
+        }
       }
     }
   }
@@ -2335,7 +1112,20 @@ fn pf_flash_attention(att : &mut Tensor<f32, [?, ?], Memory::HBM>, q : &Tensor<f
 /// Attention of each token of the chunk over the positions up to its own, as `nn_attention`: att[t]
 /// = the query heads of token t one after another, the input of the output projection. Token t is
 /// at position start + t. The tokens go in slices of up to ATTENTION_TOKENS tokens.
-fn pf_attention(att : &mut Tensor<f32, [?, ?], Memory::HBM>, heads : &mut Tensor<f32, [?, ?], Memory::HBM>, scores : &mut Tensor<f32, [?, ?], Memory::HBM>, probs : &mut Tensor<f32, [?, ?], Memory::HBM>, q : &Tensor<f32, [?, ?, ?], Memory::HBM>, k_cache : &Tensor<f16, [?, ?, ?], Memory::HBM>, v_cache : &Tensor<f16, [?, ?, ?], Memory::HBM>, start : i32, n : i32, q_heads : i32, kv_heads : i32, head_dim : i32) -> void {
+fn pf_attention(
+  att: &mut Tensor<f32, [?, ?], Memory::HBM>,
+  heads: &mut Tensor<f32, [?, ?], Memory::HBM>,
+  scores: &mut Tensor<f32, [?, ?], Memory::HBM>,
+  probs: &mut Tensor<f32, [?, ?], Memory::HBM>,
+  q: &Tensor<f32, [?, ?, ?], Memory::HBM>,
+  k_cache: &Tensor<f16, [?, ?, ?], Memory::HBM>,
+  v_cache: &Tensor<f16, [?, ?, ?], Memory::HBM>,
+  start: i32,
+  n: i32,
+  q_heads: i32,
+  kv_heads: i32,
+  head_dim: i32
+) -> void {
   assert(q_heads % kv_heads == 0 && scores.extent(0) == kv_heads * 1024, "pf_attention: q_heads must be a multiple of kv_heads, and `scores` needs 1024 rows for each key-value head");
   let group = q_heads / kv_heads;
   let mut first = 0;
@@ -2354,7 +1144,15 @@ fn pf_attention(att : &mut Tensor<f32, [?, ?], Memory::HBM>, heads : &mut Tensor
 
 /// y[first + t] = the query heads of token t of a slice one after another, for t below n. Head
 /// g * group + j is x[g * 1024 + t * 8 + j], as `pf_weigh_values` writes it.
-fn pf_flatten_heads(y : &mut Tensor<f32, [?, ?], Memory::HBM>, x : &Tensor<f32, [?, ?], Memory::HBM>, first : i32, n : i32, heads : i32, group : i32, head_dim : i32) -> void {
+fn pf_flatten_heads(
+  y: &mut Tensor<f32, [?, ?], Memory::HBM>,
+  x: &Tensor<f32, [?, ?], Memory::HBM>,
+  first: i32,
+  n: i32,
+  heads: i32,
+  group: i32,
+  head_dim: i32
+) -> void {
   let dim = heads * head_dim;
   spawn on(Topology::Device) {
     for t in 0..128 across blocks {
@@ -2373,7 +1171,12 @@ fn pf_flatten_heads(y : &mut Tensor<f32, [?, ?], Memory::HBM>, x : &Tensor<f32, 
 }
 
 /// out[r][i] = silu(gu[r][i]) * gu[r][rows + i], for r below n: the SwiGLU of each row.
-pkg fn pf_silu_mul(out : &mut Tensor<f32, [?, ?], Memory::HBM>, gu : &Tensor<f32, [?, ?], Memory::HBM>, n : i32, rows : i32) -> void {
+pkg fn pf_silu_mul(
+  out: &mut Tensor<f32, [?, ?], Memory::HBM>,
+  gu: &Tensor<f32, [?, ?], Memory::HBM>,
+  n: i32,
+  rows: i32
+) -> void {
   spawn on(Topology::Device) {
     for r in 0..n across blocks {
       for b in 0..(rows + 255) / 256 across blocks {
@@ -2392,7 +1195,13 @@ pkg fn pf_silu_mul(out : &mut Tensor<f32, [?, ?], Memory::HBM>, gu : &Tensor<f32
 
 /// `pf_silu_mul` for the rows r below n with live[r] >= 0: the positions of the experts with a token
 /// (`e_ident`). The rows of padding are left as they are, and the down product reads none of them.
-pkg fn pf_silu_mul_live(out : &mut Tensor<f32, [?, ?], Memory::HBM>, gu : &Tensor<f32, [?, ?], Memory::HBM>, live : &Tensor<i32, [?], Memory::HBM>, n : i32, rows : i32) -> void {
+pkg fn pf_silu_mul_live(
+  out: &mut Tensor<f32, [?, ?], Memory::HBM>,
+  gu: &Tensor<f32, [?, ?], Memory::HBM>,
+  live: &Tensor<i32, [?], Memory::HBM>,
+  n: i32,
+  rows: i32
+) -> void {
   spawn on(Topology::Device) {
     for r in 0..n across blocks {
       for b in 0..(rows + 255) / 256 across blocks {
@@ -2410,7 +1219,14 @@ pkg fn pf_silu_mul_live(out : &mut Tensor<f32, [?, ?], Memory::HBM>, gu : &Tenso
 }
 
 /// The experts of each token of the chunk, as `nn_top_k` does for one token.
-pkg fn pf_top_k(ids : &mut Tensor<i32, [?, ?], Memory::HBM>, weights : &mut Tensor<f32, [?, ?], Memory::HBM>, logits : &Tensor<f32, [?, ?], Memory::HBM>, n_tokens : i32, n : i32, k : i32) -> void {
+pkg fn pf_top_k(
+  ids: &mut Tensor<i32, [?, ?], Memory::HBM>,
+  weights: &mut Tensor<f32, [?, ?], Memory::HBM>,
+  logits: &Tensor<f32, [?, ?], Memory::HBM>,
+  n_tokens: i32,
+  n: i32,
+  k: i32
+) -> void {
   assert(n > 0 && n <= 256 && k > 0 && k <= n, "pf_top_k: n must be 1 to 256, and k must be 1 to n");
   spawn on(Topology::Device) {
     for t in 0..n_tokens across blocks {
@@ -2445,7 +1261,15 @@ pkg fn pf_top_k(ids : &mut Tensor<i32, [?, ?], Memory::HBM>, weights : &mut Tens
 
 /// x[t] += the sum over j of weights[t][j] * out[slot[t * k + j]], for t below n: the experts of
 /// each token, each times its weight, in the order of j.
-pkg fn pf_combine(x : &mut Tensor<f32, [?, ?], Memory::HBM>, out : &Tensor<f32, [?, ?], Memory::HBM>, weights : &Tensor<f32, [?, ?], Memory::HBM>, slot : &Tensor<i32, [?], Memory::HBM>, n : i32, k : i32, dim : i32) -> void {
+pkg fn pf_combine(
+  x: &mut Tensor<f32, [?, ?], Memory::HBM>,
+  out: &Tensor<f32, [?, ?], Memory::HBM>,
+  weights: &Tensor<f32, [?, ?], Memory::HBM>,
+  slot: &Tensor<i32, [?], Memory::HBM>,
+  n: i32,
+  k: i32,
+  dim: i32
+) -> void {
   spawn on(Topology::Device) {
     for t in 0..n across blocks {
       for b in 0..(dim + 255) / 256 across blocks {
@@ -2466,7 +1290,12 @@ pkg fn pf_combine(x : &mut Tensor<f32, [?, ?], Memory::HBM>, out : &Tensor<f32, 
 }
 
 /// y = x[t], a row of the chunk.
-pkg fn pf_take_row(y : &mut Tensor<f32, [?], Memory::HBM>, x : &Tensor<f32, [?, ?], Memory::HBM>, t : i32, dim : i32) -> void {
+pkg fn pf_take_row(
+  y: &mut Tensor<f32, [?], Memory::HBM>,
+  x: &Tensor<f32, [?, ?], Memory::HBM>,
+  t: i32,
+  dim: i32
+) -> void {
   spawn on(Topology::Device) {
     for b in 0..(dim + 255) / 256 across blocks {
       for l in 0..256 across lanes {
@@ -2484,7 +1313,14 @@ pkg fn pf_take_row(y : &mut Tensor<f32, [?], Memory::HBM>, x : &Tensor<f32, [?, 
 
 /// For each expert e, the number of its choices among the n tokens of the chunk: e_counts[e], and
 /// e_lane_counts[e * 32 + l] for the tokens of lane l of the sort, l * span to l * span + span - 1.
-pkg fn pf_count_experts(counts : &mut Tensor<i32, [?], Memory::HBM>, lane_counts : &mut Tensor<i32, [?], Memory::HBM>, ids : &Tensor<i32, [?, ?], Memory::HBM>, n : i32, k : i32, experts : i32) -> void {
+pkg fn pf_count_experts(
+  counts: &mut Tensor<i32, [?], Memory::HBM>,
+  lane_counts: &mut Tensor<i32, [?], Memory::HBM>,
+  ids: &Tensor<i32, [?, ?], Memory::HBM>,
+  n: i32,
+  k: i32,
+  experts: i32
+) -> void {
   let span = (n + 31) / 32;
   spawn on(Topology::Device) {
     for e in 0..experts across blocks {
@@ -2523,7 +1359,16 @@ pkg fn pf_count_experts(counts : &mut Tensor<i32, [?], Memory::HBM>, lane_counts
 /// of 16. Each lane of the block of an expert places the choices of its tokens. The rows of
 /// different tokens go to positions that the race proof cannot follow, so the stores are atomic
 /// (vx-lang/Vx#3450).
-pkg fn pf_place_experts(rows : &Tensor<i32, [?], Memory::HBM>, slot : &Tensor<i32, [?], Memory::HBM>, counts : &Tensor<i32, [?], Memory::HBM>, lane_counts : &Tensor<i32, [?], Memory::HBM>, ids : &Tensor<i32, [?, ?], Memory::HBM>, n : i32, k : i32, experts : i32) -> void {
+pkg fn pf_place_experts(
+  rows: &Tensor<i32, [?], Memory::HBM>,
+  slot: &Tensor<i32, [?], Memory::HBM>,
+  counts: &Tensor<i32, [?], Memory::HBM>,
+  lane_counts: &Tensor<i32, [?], Memory::HBM>,
+  ids: &Tensor<i32, [?, ?], Memory::HBM>,
+  n: i32,
+  k: i32,
+  experts: i32
+) -> void {
   let span = (n + 31) / 32;
   spawn on(Topology::Device) {
     for e in 0..experts across blocks {
@@ -2563,7 +1408,12 @@ pkg fn pf_place_experts(rows : &Tensor<i32, [?], Memory::HBM>, slot : &Tensor<i3
 
 /// bases[tb] = the expert of tile tb, for each of the `tiles` tiles of the positions. The tiles
 /// after those of the last expert get -1, and the products skip them.
-pkg fn pf_expert_bases(bases : &mut Tensor<i32, [?], Memory::HBM>, counts : &Tensor<i32, [?], Memory::HBM>, experts : i32, tiles : i32) -> void {
+pkg fn pf_expert_bases(
+  bases: &mut Tensor<i32, [?], Memory::HBM>,
+  counts: &Tensor<i32, [?], Memory::HBM>,
+  experts: i32,
+  tiles: i32
+) -> void {
   spawn on(Topology::Device) {
     for tb in 0..tiles across blocks {
       for l in 0..1 across lanes {
@@ -2586,7 +1436,7 @@ pkg fn pf_expert_bases(bases : &mut Tensor<i32, [?], Memory::HBM>, counts : &Ten
 /// router (#44). Gives the number of tiles of the products: all the tiles of the positions, because
 /// the CPU does not know how many the experts use. The products skip the tiles after those of the
 /// last expert.
-fn pf_sort_by_expert(p : &mut Prefill, n : i32, k : i32, experts : i32) -> i32 {
+fn pf_sort_by_expert(p: &mut Prefill, n: i32, k: i32, experts: i32) -> i32 {
   let tiles = p.e_rows.len() / 16;
   pf_count_experts(&mut p.e_counts, &mut p.e_lane_counts, &p.ids, n, k, experts);
   pf_place_experts(&p.e_rows, &p.slot, &p.e_counts, &p.e_lane_counts, &p.ids, n, k, experts);
@@ -2598,7 +1448,10 @@ fn pf_sort_by_expert(p : &mut Prefill, n : i32, k : i32, experts : i32) -> i32 {
 /// ident[p] = p where rows[p] has a token, and -1 for padding. The products of a chunk skip the
 /// multiplies of the half of a tile of 32 that has only padding, so the list of the down product of
 /// the experts, whose input rows are the positions, must have -1 for padding too.
-pkg fn pf_live_positions(ident : &mut Tensor<i32, [?], Memory::HBM>, rows : &Tensor<i32, [?], Memory::HBM>) -> void {
+pkg fn pf_live_positions(
+  ident: &mut Tensor<i32, [?], Memory::HBM>,
+  rows: &Tensor<i32, [?], Memory::HBM>
+) -> void {
   let positions = rows.len();
   spawn on(Topology::Device) {
     for b in 0..(positions + 255) / 256 across blocks {
@@ -2619,7 +1472,7 @@ pkg fn pf_live_positions(ident : &mut Tensor<i32, [?], Memory::HBM>, rows : &Ten
 
 /// The mixture of experts of a layer, for the n tokens of the chunk: x += the experts of each
 /// token, for the norm of x in xn.
-fn pf_experts(p : &mut Prefill, layer : &Layer, c : &Config, n : i32, tiles : i32) -> void {
+fn pf_experts(p: &mut Prefill, layer: &Layer, c: &Config, n: i32, tiles: i32) -> void {
   let k = c.experts_per_token;
   let inter = c.moe_intermediate_size;
   pf_mm_bf16(&mut p.router, &layer.router, &p.xn, &p.rows, &p.zeros, 0, &p.no_bias, false, false, c.num_experts, c.hidden_size, tiles);
@@ -2634,7 +1487,7 @@ fn pf_experts(p : &mut Prefill, layer : &Layer, c : &Config, n : i32, tiles : i3
 
 /// Runs tokens start to start + n - 1 of the prompt, in `p.tokens`, through every layer. Their
 /// keys and values go to the caches, and their hidden states to p.x.
-fn pf_chunk(w : &Weights, s : &mut State, p : &mut Prefill, start : i32, n : i32) -> void {
+fn pf_chunk(w: &Weights, s: &mut State, p: &mut Prefill, start: i32, n: i32) -> void {
   let c = &w.config;
   let eps = c.rms_norm_eps as f32;
   let tiles = (n + 15) / 16;
@@ -2675,7 +1528,13 @@ fn pf_chunk(w : &Weights, s : &mut State, p : &mut Prefill, start : i32, n : i32
 /// tokens. Token i goes to position i of the KV cache, so the cache must already hold the rows of
 /// positions below `first`. The hidden state of the last token is then in `s.x`, as after
 /// `run_layers`, so `predict` gives the next token.
-pkg fn run_prompt(w : &Weights, s : &mut State, p : &mut Prefill, tokens : &Vec<i32>, first : i32) -> void {
+pkg fn run_prompt(
+  w: &Weights,
+  s: &mut State,
+  p: &mut Prefill,
+  tokens: &Vec<i32>,
+  first: i32
+) -> void {
   let c = &w.config;
   let count = tokens.len();
   assert(first >= 0 && first < count && count <= s.max_seq, "run_prompt: the tokens must end after `first` and fit in the KV cache");
@@ -2710,14 +1569,14 @@ pkg fn run_prompt(w : &Weights, s : &mut State, p : &mut Prefill, tokens : &Vec<
 }
 
 /// Runs the prompt through every layer, in chunks of up to `chunk` tokens, from position 0.
-pub fn prefill_in_chunks(w : &Weights, s : &mut State, prompt : &Vec<i32>, chunk : i32) -> void {
+pub fn prefill_in_chunks(w: &Weights, s: &mut State, prompt: &Vec<i32>, chunk: i32) -> void {
   let mut p = new_prefill(&w.config, s.max_seq, chunk);
   run_prompt(w, s, &mut p, prompt, 0);
   return;
 }
 
 /// `prefill_in_chunks` with chunks of up to CHUNK tokens, or fewer for a shorter prompt.
-pub fn prefill(w : &Weights, s : &mut State, prompt : &Vec<i32>) -> void {
+pub fn prefill(w: &Weights, s: &mut State, prompt: &Vec<i32>) -> void {
   let chunk = i32::min(CHUNK, (prompt.len() + 15) / 16 * 16);
   prefill_in_chunks(w, s, prompt, chunk);
   return;
