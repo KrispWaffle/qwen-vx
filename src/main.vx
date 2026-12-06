@@ -32,7 +32,10 @@ import qwen::weights;
 import qwen::model;
 import qwen::mtp35;
 import qwen::qwen35;
+import qwen::cpu_moe;
 import qwen::qwen4;
+import qwen::prefill4;
+import qwen::mtp4;
 import qwen::prefill35;
 import qwen::prefill;
 import qwen::session;
@@ -67,12 +70,21 @@ struct Options {
   has_draft : bool,
   mtp : *const i8,
   has_mtp : bool,
+  mtp_weights : *const i8,
+  has_mtp_weights : bool,
   mtp_vocab : *const i8,
   has_mtp_vocab : bool,
   think : bool,
   ignore_eos : bool,
   prompt_runs : *const i8,
   has_prompt_runs : bool,
+  cpu_moe : *const i8,
+  has_cpu_moe : bool,
+  threads : *const i8,
+  has_threads : bool,
+  stop_file : *const i8,
+  has_stop_file : bool,
+  kv_q4 : bool,
 }
 
 /// The options of `argv`. Asserts that they are complete and that they fit together.
@@ -104,12 +116,21 @@ fn parse_options(argc: i32, argv: *mut *mut i8) -> Options {
     has_draft: false,
     mtp: empty,
     has_mtp: false,
+    mtp_weights: empty,
+    has_mtp_weights: false,
     mtp_vocab: empty,
     has_mtp_vocab: false,
     think: false,
     ignore_eos: false,
     prompt_runs: empty,
     has_prompt_runs: false,
+    cpu_moe: empty,
+    has_cpu_moe: false,
+    threads: empty,
+    has_threads: false,
+    stop_file: empty,
+    has_stop_file: false,
+    kv_q4: false,
   };
   let mut i = 2;
   while i < argc {
@@ -128,6 +149,9 @@ fn parse_options(argc: i32, argv: *mut *mut i8) -> Options {
       i = i + 1;
     } else if same(name, "--lines") {
       o.lines = true;
+      i = i + 1;
+    } else if same(name, "--kv-q4") {
+      o.kv_q4 = true;
       i = i + 1;
     } else {
       assert(i + 1 < argc, "give: WEIGHTS --tokens 1,2,3 --steps N, or WEIGHTS --tokenizer FILE (--prompt TEXT | --prompt-file FILE) [--chat] [--lines] --steps N");
@@ -159,12 +183,24 @@ fn parse_options(argc: i32, argv: *mut *mut i8) -> Options {
       } else if same(name, "--mtp") {
         o.mtp = value;
         o.has_mtp = true;
+      } else if same(name, "--mtp-weights") {
+        o.mtp_weights = value;
+        o.has_mtp_weights = true;
       } else if same(name, "--mtp-vocab") {
         o.mtp_vocab = value;
         o.has_mtp_vocab = true;
       } else if same(name, "--prompt-runs") {
         o.prompt_runs = value;
         o.has_prompt_runs = true;
+      } else if same(name, "--cpu-moe") {
+        o.cpu_moe = value;
+        o.has_cpu_moe = true;
+      } else if same(name, "--threads") {
+        o.threads = value;
+        o.has_threads = true;
+      } else if same(name, "--stop-file") {
+        o.stop_file = value;
+        o.has_stop_file = true;
       } else {
         assert(same(name, "--steps"), "give: WEIGHTS --tokens 1,2,3 --steps N, or WEIGHTS --tokenizer FILE (--prompt TEXT | --prompt-file FILE) [--chat] [--lines] --steps N");
         o.steps = value;
@@ -1014,20 +1050,286 @@ fn run_qwen35(
   return 0;
 }
 
+/// Speculative decode loop for Qwen4 MoE using standalone 1-layer MTP weights (`src/mtp4.vx`).
+fn generate_with_mtp4(
+  w: &Qwen4Weights,
+  mtp_w: &Qwen4MtpWeights,
+  s: &mut Qwen4State,
+  m: &mut Mtp4State,
+  pool: &CpuMoePool,
+  t: &Tokenizer,
+  eos: i32,
+  text_mode: bool,
+  prompt: &Vec<i32>,
+  first: i32,
+  steps: i32,
+  k_max: i32,
+  k_long: i32,
+  k_share: f64,
+  vocab: i32,
+  has_cpu_moe: bool,
+  next_slot: &mut Tensor<i32, [?], Memory::HBM>,
+  start: &mut Instant
+) -> i32 {
+  let c = &w.config;
+  assert(k_max >= 1 && k_max < ROUND4_MAX, "--mtp for Qwen4 must be 1 to ROUND4_MAX - 1");
+  assert(k_long == 0 || (k_long >= k_max && k_long < ROUND4_MAX), "--mtp long must be k_max to ROUND4_MAX - 1");
+  let mut r = new_round4(c, pool.num_workers, has_cpu_moe);
+  let mut token = first;
+  let mut pos = prompt.len();
+  let mut step = 0;
+  let mut going = show(t, eos, text_mode, 0, token, read_logit(&s.logits, token));
+
+  let mut has_first_draft = false;
+  let mut next_d1 = 0;
+  let mut rounds = 0;
+  let mut drafted = 0;
+  let mut accepted = 0;
+  let mut ema : f64 = 0.0;
+  let mut timed_tokens = 0;
+  let mut timer_started = false;
+
+  while going && step + 1 < steps {
+    let room = steps - step - 1;
+    let want = if k_long > k_max && ema >= k_share { k_long } else { k_max };
+    let k = i32::min(want, room - 1);
+    if k <= 0 {
+      run_qwen4_token_with_pool(w, s, pool, token, pos);
+      predict_qwen4(w, s, next_slot);
+      token = read_token(next_slot);
+      step = step + 1;
+      pos = pos + 1;
+      if timer_started {
+        timed_tokens = timed_tokens + 1;
+      }
+      let logit = if !text_mode { read_logit(&s.logits, token) } else { 0.0 };
+      going = show(t, eos, text_mode, step, token, logit);
+    } else {
+      if !has_first_draft {
+        next_d1 = mtp4_step(w, mtp_w, s, m, pool, token, pos - 1, true, vocab);
+      }
+      let mut draft = Vec<i32>::new();
+      draft.push(next_d1);
+      if k > 1 {
+        mtp4_backup_idx_tail(m, c.indexer_compress_ratio);
+        for j in 1..k {
+          let dj = mtp4_step(w, mtp_w, s, m, pool, draft[j - 1], pos - 1 + j, true, vocab);
+          draft.push(dj);
+        }
+      }
+
+      let mut inputs = Vec<i32>::new();
+      inputs.push(token);
+      for i in 0..k {
+        inputs.push(draft[i]);
+      }
+      run_round4(w, s, &mut r, pool, &inputs, pos, k + 1);
+      let choice = transfer(&r.next, Memory::CPU_DRAM);
+
+      rounds = rounds + 1;
+      drafted = drafted + k;
+      let mut j = 0;
+      let mut more = true;
+      let mut emitted = 0;
+      while more && going {
+        token = choice[j];
+        step = step + 1;
+        emitted = emitted + 1;
+        let logit = if !text_mode { round_logit(&r.logits, j, token) } else { 0.0 };
+        going = show(t, eos, text_mode, step, token, logit);
+        more = j < k && draft[j] == token;
+        if more {
+          accepted = accepted + 1;
+          ema = ema * 0.9 + 0.1;
+          j = j + 1;
+        } else if j < k {
+          ema = ema * 0.9;
+        }
+      }
+      let kept = emitted;
+      if going && step + 1 < steps {
+        commit_round4(w, s, &r, kept, pos);
+        if k > 1 {
+          mtp4_restore_idx_tail(m, c.indexer_compress_ratio);
+        }
+        let mut mtp_toks = Vec<i32>::new();
+        for i in 0..kept {
+          mtp_toks.push(choice[i]);
+        }
+        next_d1 = mtp4_rows(w, mtp_w, s, &mut r, m, pool, &mtp_toks, pos, kept, vocab);
+        has_first_draft = true;
+      }
+      pos = pos + kept;
+      if !timer_started {
+        *start = Instant::now();
+        timer_started = true;
+      } else {
+        timed_tokens = timed_tokens + kept;
+      }
+    }
+  }
+  if text_mode {
+    println!("");
+  }
+  println!("rounds={} drafted={} accepted={};", rounds, drafted, accepted);
+  free_round4(&r);
+  return timed_tokens;
+}
+
 /// `main` for a Qwen4 MoE model (weight file v3, arch 2).
+fn run_qwen4_loop(
+  w: &Qwen4Weights,
+  mtp_w: &Qwen4MtpWeights,
+  s: &mut Qwen4State,
+  m: &mut Mtp4State,
+  pool: &CpuMoePool,
+  t: &Tokenizer,
+  text_mode: bool,
+  eos: i32,
+  prompt: &Vec<i32>,
+  steps: i32,
+  cpu_moe: i32,
+  mtp: i32,
+  mtp_long: i32,
+  mtp_share: f64,
+  mtp_vocab: i32,
+  runs: i32,
+  next_slot: &mut Tensor<i32, [?], Memory::HBM>
+) -> void {
+  let count = prompt.len();
+  let use_mtp = mtp_w.present && mtp > 0;
+  let vocab = if mtp_vocab > 0 { mtp_vocab } else { i32::min(MTP_VOCAB, w.config.vocab_size) };
+  let use_pf = count >= 16 && !pf4_disabled();
+  let mut token = 0;
+  let mut prompt_ms : f64 = 0.0;
+  if use_pf {
+    let mut p = new_prefill4(&w.config, prefill4_chunk(count), pool.num_workers, cpu_moe > 0);
+    if runs > 1 {
+      // Warm up prefill kernels (including hybrid GPU staging when active) before timing.
+      if use_mtp {
+        prefill_qwen4_range_mtp(w, mtp_w, s, m, pool, &mut p, prompt, 0);
+      } else {
+        prefill_qwen4_range(w, s, pool, &mut p, prompt, 0);
+      }
+      predict_qwen4(w, s, next_slot);
+      let _w = read_token(next_slot);
+      reset_qwen4_state(&w.config, s);
+      if use_mtp {
+        reset_mtp4_state(&w.config, m);
+      }
+    }
+    for run in 0..runs {
+      if run > 0 {
+        reset_qwen4_state(&w.config, s);
+        if use_mtp {
+          reset_mtp4_state(&w.config, m);
+        }
+      }
+      let prompt_start = Instant::now();
+      if use_mtp {
+        prefill_qwen4_range_mtp(w, mtp_w, s, m, pool, &mut p, prompt, 0);
+      } else {
+        prefill_qwen4_range(w, s, pool, &mut p, prompt, 0);
+      }
+      predict_qwen4(w, s, next_slot);
+      token = read_token(next_slot);
+      prompt_ms = f64::from(prompt_start.elapsed().as_secs_f32()) * 1000.0;
+      if runs > 1 {
+        println!("time prompt_ms={};", prompt_ms);
+      }
+    }
+    free_prefill4(&p);
+  } else {
+    let hc_dim = w.config.hc_count * w.config.hidden_size;
+    let prompt_start = Instant::now();
+    for i in 0..count {
+      if use_mtp && i > 0 {
+        let _u = mtp4_step(w, mtp_w, s, m, pool, prompt[i], i - 1, false, vocab);
+      }
+      run_qwen4_token_with_pool(w, s, pool, prompt[i], i);
+      if use_mtp {
+        copy_f32(&mut m.h, &s.res_hc, hc_dim);
+      }
+    }
+    predict_qwen4(w, s, next_slot);
+    token = read_token(next_slot);
+    prompt_ms = f64::from(prompt_start.elapsed().as_secs_f32()) * 1000.0;
+  }
+
+  let mut start = Instant::now();
+  let mut decoded = 0;
+  if use_mtp {
+    decoded = generate_with_mtp4(w, mtp_w, s, m, pool, t, eos, text_mode, prompt, token, steps, mtp, mtp_long, mtp_share, vocab, cpu_moe > 0, next_slot, &mut start);
+  } else {
+    for step in 0..steps {
+      if text_mode {
+        if ends_text(t, eos, token) {
+          break;
+        }
+        write_token(t, token);
+      } else {
+        println!("step={} token={} logit={};", step, token, read_logit(&s.logits, token));
+      }
+      if step == 1 {
+        start = Instant::now();
+      }
+      if step + 1 < steps {
+        run_qwen4_token_with_pool(w, s, pool, token, count + step);
+        predict_qwen4(w, s, next_slot);
+        token = read_token(next_slot);
+        if step > 0 {
+          decoded = decoded + 1;
+        }
+      }
+    }
+    if text_mode {
+      println!("");
+    }
+  }
+  if decoded > 0 {
+    let ms = f64::from(start.elapsed().as_secs_f32()) * 1000.0 / f64::from(decoded);
+    println!("time ms_per_token={};", ms);
+  }
+  println!("time prompt_ms_per_token={};", prompt_ms / f64::from(count));
+  return;
+}
+
 fn run_qwen4(
   path: *const i8,
+  mtp_path: *const i8,
+  has_mtp_weights: bool,
+  mtp: i32,
+  mtp_long: i32,
+  mtp_share: f64,
+  mtp_vocab: i32,
   t: &Tokenizer,
   text_mode: bool,
   chat: bool,
   ignore_eos: bool,
   prompt: &Vec<i32>,
-  steps: i32
+  steps: i32,
+  context: i32,
+  cpu_moe: i32,
+  threads: i32,
+  runs: i32,
+  kv_q4: bool
 ) -> i32 {
-  let w = load_qwen4_weights(path);
+  let w = load_qwen4_weights_offload(path, cpu_moe);
+  let use_mtp = has_mtp_weights && mtp > 0;
+  let mtp_w = if use_mtp {
+    load_qwen4_mtp_weights(mtp_path, &w.config, cpu_moe > 0)
+  } else {
+    empty_qwen4_mtp_weights()
+  };
   let eos = if ignore_eos { -1 } else { w.config.eos_token_id };
   let count = prompt.len();
-  let mut s = new_qwen4_state(&w.config, count + steps);
+  let max_seq = if context > count + steps { context } else { count + steps };
+  let mut s = new_qwen4_state_kv(&w.config, max_seq, kv_q4);
+  let mut m = if use_mtp {
+    new_mtp4_state(&w.config, max_seq, kv_q4)
+  } else {
+    new_mtp4_state_none()
+  };
   for i in 0..count {
     assert(prompt[i] >= 0 && prompt[i] < w.config.vocab_size, "a token of the prompt is not in the vocabulary");
   }
@@ -1049,45 +1351,22 @@ fn run_qwen4(
     println!(";");
   }
 
-  let prompt_start = Instant::now();
-  for i in 0..count {
-    run_qwen4_token(&w, &mut s, prompt[i], i);
-  }
-  predict_qwen4(&w, &mut s, &mut next_slot);
-  let mut token = read_token(&next_slot);
-  let prompt_ms = f64::from(prompt_start.elapsed().as_secs_f32()) * 1000.0;
-
-  let mut start = Instant::now();
-  let mut decoded = 0;
-  for step in 0..steps {
-    if text_mode {
-      if ends_text(t, eos, token) {
-        break;
+  let workers = if cpu_moe > 0 { i32::min(threads, w.config.experts_per_token) } else { 1 };
+  let pool = new_cpu_moe_pool(workers, w.config.experts_per_token, w.config.hidden_size, w.config.moe_intermediate_size, &s.e4m3_lut);
+  if workers > 1 {
+    tasks {
+      for wid in 1..workers {
+        spawn {
+          cpu_moe_worker_loop(&pool, wid);
+        };
       }
-      write_token(t, token);
-    } else {
-      println!("step={} token={} logit={};", step, token, read_logit(&s.logits, token));
-    }
-    if step == 1 {
-      start = Instant::now();
-    }
-    if step + 1 < steps {
-      run_qwen4_token(&w, &mut s, token, count + step);
-      predict_qwen4(&w, &mut s, &mut next_slot);
-      token = read_token(&next_slot);
-      if step > 0 {
-        decoded = decoded + 1;
-      }
-    }
+      run_qwen4_loop(&w, &mtp_w, &mut s, &mut m, &pool, t, text_mode, eos, prompt, steps, cpu_moe, mtp, mtp_long, mtp_share, mtp_vocab, runs, &mut next_slot);
+      cpu_moe_shutdown(&pool);
+    };
+  } else {
+    run_qwen4_loop(&w, &mtp_w, &mut s, &mut m, &pool, t, text_mode, eos, prompt, steps, cpu_moe, mtp, mtp_long, mtp_share, mtp_vocab, runs, &mut next_slot);
   }
-  if text_mode {
-    println!("");
-  }
-  if decoded > 0 {
-    let ms = f64::from(start.elapsed().as_secs_f32()) * 1000.0 / f64::from(decoded);
-    println!("time ms_per_token={};", ms);
-  }
-  println!("time prompt_ms_per_token={};", prompt_ms / f64::from(count));
+  free_cpu_moe_pool(&pool);
   return 0;
 }
 
@@ -1095,7 +1374,27 @@ fn main(argc: i32, argv: *mut *mut i8) -> i32 {
   let o = parse_options(argc, argv);
   if o.session {
     let context = parse_numbers(o.context);
-    return run_session(o.weights, o.tokenizer, o.requests, o.replies, context[0]);
+    let cpu_moe = if o.has_cpu_moe { parse_numbers(o.cpu_moe)[0] } else { 0 };
+    let threads = if o.has_threads { parse_numbers(o.threads)[0] } else { 8 };
+    let mut mtp = 0;
+    let mut mtp_long = 0;
+    let mut mtp_share : f64 = 1.0;
+    if o.has_mtp {
+      let k = parse_numbers(o.mtp);
+      mtp = k[0];
+      if k.len() > 1 {
+        mtp_long = k[1];
+        mtp_share = MTP_LONGER_SHARE;
+      }
+      if k.len() > 2 {
+        mtp_share = f64::from(k[2]) / 100.0;
+      }
+    } else if o.has_mtp_weights {
+      mtp = 1;
+    }
+    let mtp_vocab = if o.has_mtp_vocab { parse_numbers(o.mtp_vocab)[0] } else { 0 };
+    assert(threads >= 1, "--threads must be at least 1");
+    return run_session(o.weights, o.mtp_weights, o.has_mtp_weights, mtp, mtp_long, mtp_share, mtp_vocab, o.tokenizer, o.requests, o.replies, o.stop_file, context[0], cpu_moe, threads, o.kv_q4);
   }
   let t = if o.has_tokenizer { load_tokenizer(o.tokenizer) } else { no_tokenizer() };
   // Text mode prints text. Otherwise the program prints the lines of `reference.py`.
@@ -1108,7 +1407,30 @@ fn main(argc: i32, argv: *mut *mut i8) -> i32 {
 
   let arch = weight_file_arch(o.weights);
   if arch == ARCH_QWEN4 {
-    return run_qwen4(o.weights, &t, text_mode, o.chat, o.ignore_eos, &prompt, steps);
+    let context = if o.has_context { parse_numbers(o.context)[0] } else { 0 };
+    let cpu_moe = if o.has_cpu_moe { parse_numbers(o.cpu_moe)[0] } else { 0 };
+    let threads = if o.has_threads { parse_numbers(o.threads)[0] } else { 8 };
+    let runs = if o.has_prompt_runs { parse_numbers(o.prompt_runs)[0] } else { 1 };
+    let mut mtp = 0;
+    let mut mtp_long = 0;
+    let mut mtp_share : f64 = 1.0;
+    if o.has_mtp {
+      let k = parse_numbers(o.mtp);
+      mtp = k[0];
+      if k.len() > 1 {
+        mtp_long = k[1];
+        mtp_share = MTP_LONGER_SHARE;
+      }
+      if k.len() > 2 {
+        mtp_share = f64::from(k[2]) / 100.0;
+      }
+    } else if o.has_mtp_weights {
+      mtp = 1;
+    }
+    let mtp_vocab = if o.has_mtp_vocab { parse_numbers(o.mtp_vocab)[0] } else { 0 };
+    assert(threads >= 1, "--threads must be at least 1");
+    assert(runs >= 1, "--prompt-runs must be at least 1");
+    return run_qwen4(o.weights, o.mtp_weights, o.has_mtp_weights, mtp, mtp_long, mtp_share, mtp_vocab, &t, text_mode, o.chat, o.ignore_eos, &prompt, steps, context, cpu_moe, threads, runs, o.kv_q4);
   }
   if arch == 1 {
     let mut draft = 0;

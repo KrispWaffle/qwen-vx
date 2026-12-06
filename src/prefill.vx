@@ -447,7 +447,7 @@ fn pf_mm_q4_set(
 /// the f16 scale of its 32 columns. The weights go to shared memory as [column][row], and the
 /// inputs as [token][column], so that the lanes of a subgroup write consecutive words, and the
 /// matmul gives [token][row].
-fn pf_mm_q4(
+pkg fn pf_mm_q4(
   y: &mut Tensor<f32, [?, ?], Memory::HBM>,
   w: &Tensor<u32, [?], Memory::HBM>,
   scales: &Tensor<f16, [?], Memory::HBM>,

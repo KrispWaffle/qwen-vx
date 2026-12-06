@@ -1,0 +1,2028 @@
+//===- prefill4.vx - Batched prefill for Qwen4 MoE --------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Batched chunked prefill for Qwen4 / Qwen3.8-Flash-Next (arch 2, weight file v3):
+// - Batched Hyper-Connections (fused hc_combine + grouped RMSNorm, Tensor-Core down/up/inject)
+// - Batched PLE / Engram n-gram lookup (host prefetch + decode, fused signed-sqrt gate, parallel dilated conv1d)
+// - Batched Gated DeltaNet with sigmoid output gate (reusing `pf_dn_*` from prefill35)
+// - Batched Full Attention with QSA 4-token block compression indexer (dense flash attention <= budget,
+//   exact QSA sparse fallback > budget)
+// - Batched MoE: 16-padded GPU Tensor-Core MoE for GPU layers, and hybrid AVX-512 VNNI CPU +
+//   PCIe-streamed GPU Tensor-Core MoE in parallel for CPU-offloaded layers.
+import core::convert;
+import core::num;
+import core::ptr;
+import core::sync::atomic;
+import std::libc;
+import std::nn;
+import std::vec;
+import qwen::cpu_moe;
+import qwen::gated_attention;
+import qwen::prefill;
+import qwen::prefill35;
+import qwen::qwen4;
+import qwen::weights;
+
+extern {
+  fn atoi(s: *const i8) -> i32;
+  fn getenv(name: *const i8) -> *const i8;
+  fn madvise(addr: *mut i8, len: usize, advice: i32) -> i32;
+  fn cudaMemcpy(dst: *mut i8, src: *const i8 in Memory::HBM, count: usize, kind: i32) -> i32;
+  fn cudaMemcpyAsync(
+    dst: *mut i8 in Memory::HBM,
+    src: *const i8,
+    count: usize,
+    kind: i32,
+    stream: *mut i8
+  ) -> i32;
+  fn vx_cuda_get_stream() -> *mut i8;
+  fn vx_cuda_free_mem() -> i64;
+  fn vx_tc_mm_q4_dense(
+    y: *mut f32 in Memory::HBM,
+    w: *const u32 in Memory::HBM,
+    scales: *const f16 in Memory::HBM,
+    x: *const f32 in Memory::HBM,
+    n: i32,
+    rows: i32,
+    cols: i32,
+    x_stride: i32,
+    y_stride: i32,
+    stream: *mut i8
+  ) -> void;
+  fn vx_tc_mm_q4_moe(
+    y: *mut f32 in Memory::HBM,
+    w: *const u32 in Memory::HBM,
+    scales: *const f16 in Memory::HBM,
+    x: *const f32 in Memory::HBM,
+    list: *const i32 in Memory::HBM,
+    bases: *const i32 in Memory::HBM,
+    stride: i32,
+    rows: i32,
+    cols: i32,
+    x_stride: i32,
+    y_stride: i32,
+    tiles: i32,
+    stream: *mut i8
+  ) -> void;
+  fn vx_tc_moe_down_q4_accum(
+    block_out: *mut f32 in Memory::HBM,
+    w: *const u32 in Memory::HBM,
+    scales: *const f16 in Memory::HBM,
+    h: *const f32 in Memory::HBM,
+    ident: *const i32 in Memory::HBM,
+    bases: *const i32 in Memory::HBM,
+    out_toks: *const i32 in Memory::HBM,
+    out_wts: *const f32 in Memory::HBM,
+    stride: i32,
+    rows: i32,
+    cols: i32,
+    x_stride: i32,
+    y_stride: i32,
+    tiles: i32,
+    stream: *mut i8
+  ) -> void;
+  fn vx_tc_moe_stream_range_pinned(
+    block_out: *mut f32 in Memory::HBM,
+    e_gu: *mut f32 in Memory::HBM,
+    e_h: *mut f32 in Memory::HBM,
+    x: *const f32 in Memory::HBM,
+    pinned_base: *const u8,
+    active_exps: *const i32,
+    exp_offs: *const i32,
+    exp_toks: *const i32,
+    exp_wts: *const f32,
+    a_start: i32,
+    a_end: i32,
+    inter: i32,
+    hidden: i32,
+    x_stride: i32,
+    y_stride: i32,
+    gu_stride: i32,
+    h_stride: i32,
+    max_positions: i32,
+    stream: *mut i8
+  ) -> void;
+  fn vx_tc_mm_bf16_dense(
+    y: *mut f32 in Memory::HBM,
+    w: *const bf16 in Memory::HBM,
+    x: *const f32 in Memory::HBM,
+    n: i32,
+    rows: i32,
+    cols: i32,
+    x_stride: i32,
+    y_stride: i32,
+    stream: *mut i8
+  ) -> void;
+  fn vx_tc_moe_stream_range(
+    block_out: *mut f32 in Memory::HBM,
+    e_gu: *mut f32 in Memory::HBM,
+    e_h: *mut f32 in Memory::HBM,
+    x: *const f32 in Memory::HBM,
+    gu_codes_host: *const u8,
+    gu_scales_host: *const f16,
+    dn_codes_host: *const u8,
+    dn_scales_host: *const f16,
+    active_exps: *const i32,
+    exp_offs: *const i32,
+    exp_toks: *const i32,
+    exp_wts: *const f32,
+    a_start: i32,
+    a_end: i32,
+    inter: i32,
+    hidden: i32,
+    x_stride: i32,
+    y_stride: i32,
+    gu_stride: i32,
+    h_stride: i32,
+    max_positions: i32,
+    stream: *mut i8
+  ) -> void;
+  fn vx_q4kv_norm_rope_store(
+    q_out: *mut f32 in Memory::HBM,
+    k_codes: *mut u32 in Memory::HBM,
+    k_scales: *mut f16 in Memory::HBM,
+    v_codes: *mut u32 in Memory::HBM,
+    v_scales: *mut f16 in Memory::HBM,
+    qkvg: *const f32 in Memory::HBM,
+    q_norm: *const f32 in Memory::HBM,
+    k_norm: *const f32 in Memory::HBM,
+    cos_tab: *const f32 in Memory::HBM,
+    sin_tab: *const f32 in Memory::HBM,
+    pos_buf: *const i32 in Memory::HBM,
+    use_pos_buf: i32,
+    start: i32,
+    n: i32,
+    q_heads: i32,
+    kv_heads: i32,
+    rot: i32,
+    cos_stride: i32,
+    qkvg_stride: i32,
+    eps: f32,
+    stream: *mut i8
+  ) -> void;
+  fn vx_q4kv_decode_attn(
+    y: *mut f32 in Memory::HBM,
+    part: *mut f32 in Memory::HBM,
+    q: *const f32 in Memory::HBM,
+    k_codes: *const u32 in Memory::HBM,
+    k_scales: *const f16 in Memory::HBM,
+    v_codes: *const u32 in Memory::HBM,
+    v_scales: *const f16 in Memory::HBM,
+    qkvg: *const f32 in Memory::HBM,
+    pos_buf: *const i32 in Memory::HBM,
+    indices: *const i32 in Memory::HBM,
+    mode: i32,
+    pos_or_nsel: i32,
+    q_heads: i32,
+    kv_heads: i32,
+    scale: f32,
+    stream: *mut i8
+  ) -> void;
+  fn vx_q4kv_prefill_attn(
+    y: *mut f32 in Memory::HBM,
+    q: *const f32 in Memory::HBM,
+    k_codes: *const u32 in Memory::HBM,
+    k_scales: *const f16 in Memory::HBM,
+    v_codes: *const u32 in Memory::HBM,
+    v_scales: *const f16 in Memory::HBM,
+    qkvg: *const f32 in Memory::HBM,
+    start: i32,
+    n: i32,
+    q_heads: i32,
+    kv_heads: i32,
+    gate_at: i32,
+    y_stride: i32,
+    qkvg_stride: i32,
+    scale: f32,
+    stream: *mut i8
+  ) -> void;
+  fn vx_silu_mul_live_inplace(
+    gu: *mut f32 in Memory::HBM,
+    ident: *const i32 in Memory::HBM,
+    positions: i32,
+    inter: i32,
+    gu_stride: i32,
+    stream: *mut i8
+  ) -> void;
+  fn vx_qsa_batch_select(
+    sel_tokens: *mut i32 in Memory::HBM,
+    idx_q: *const f32 in Memory::HBM,
+    pooled_k: *const f32 in Memory::HBM,
+    start: i32,
+    dense_n: i32,
+    n_sparse: i32,
+    idx_q_heads: i32,
+    cr: i32,
+    group_budget: i32,
+    sel_stride: i32,
+    stream: *mut i8
+  ) -> void;
+  fn vx_q4kv_sparse_prefill_attn(
+    y: *mut f32 in Memory::HBM,
+    q: *const f32 in Memory::HBM,
+    k_codes: *const u32 in Memory::HBM,
+    k_scales: *const f16 in Memory::HBM,
+    v_codes: *const u32 in Memory::HBM,
+    v_scales: *const f16 in Memory::HBM,
+    qkvg: *const f32 in Memory::HBM,
+    sel_tokens: *const i32 in Memory::HBM,
+    start: i32,
+    dense_n: i32,
+    n_sparse: i32,
+    q_heads: i32,
+    kv_heads: i32,
+    cr: i32,
+    group_budget: i32,
+    sel_stride: i32,
+    gate_at: i32,
+    y_stride: i32,
+    qkvg_stride: i32,
+    scale: f32,
+    stream: *mut i8
+  ) -> void;
+  fn vx_f16kv_sparse_prefill_attn(
+    y: *mut f32 in Memory::HBM,
+    q: *const f32 in Memory::HBM,
+    k_cache: *const f16 in Memory::HBM,
+    v_cache: *const f16 in Memory::HBM,
+    qkvg: *const f32 in Memory::HBM,
+    sel_tokens: *const i32 in Memory::HBM,
+    start: i32,
+    dense_n: i32,
+    n_sparse: i32,
+    q_heads: i32,
+    kv_heads: i32,
+    cr: i32,
+    group_budget: i32,
+    sel_stride: i32,
+    gate_at: i32,
+    y_stride: i32,
+    qkvg_stride: i32,
+    scale: f32,
+    stream: *mut i8
+  ) -> void;
+}
+
+const PF4_CHUNK : i32 = 1024;
+
+pub fn pf4_disabled() -> bool {
+  let v = unsafe { getenv("VX_NO_PREFILL") };
+  return !is_null(v);
+}
+
+pub fn prefill4_chunk(count: i32) -> i32 {
+  let free_b = unsafe { vx_cuda_free_mem() };
+  let mut cap = PF4_CHUNK;
+  if free_b > 0 {
+    if free_b < 110 * 1024 * 1024 {
+      cap = 64;
+    } else if free_b < 170 * 1024 * 1024 {
+      cap = 256;
+    } else if free_b < 290 * 1024 * 1024 {
+      cap = 512;
+    }
+  }
+  let env_c = unsafe { getenv("VX_PF4_CHUNK") };
+  if !is_null(env_c) {
+    let ev = unsafe { atoi(env_c) };
+    if ev >= 16 && ev % 16 == 0 {
+      cap = ev;
+    }
+  }
+  return i32::min(cap, ((count + 15) / 16) * 16);
+}
+
+fn pf4_expert_positions(c: &Config, chunk: i32) -> i32 {
+  let k = i32::max(c.experts_per_token, 1);
+  let experts = i32::max(c.num_experts, 1);
+  return ((chunk * k + experts * 15 + 15) / 16) * 16;
+}
+
+/// Reusable GPU and host buffers for Qwen4 batched prefill of chunks up to `chunk` tokens.
+struct Prefill4 {
+  chunk : i32,
+  cap : i32,
+  positions : i32,
+  proj_cols : i32,
+  has_cpu_moe : bool,
+  has_stage : bool,
+  tokens : Tensor<i32, [?], Memory::HBM>,
+  rows : Tensor<i32, [?], Memory::HBM>,
+  zeros : Tensor<i32, [?], Memory::HBM>,
+  no_bias : Tensor<bf16, [?], Memory::HBM>,
+  res_hc : Tensor<f32, [?, ?], Memory::HBM>,
+  // Reused phase workspaces (disjoint across PLE / hc_mix / attention+DeltaNet / MoE):
+  //   ws_a: hc_xn [cap, hc_dim] | proj [cap, proj_cols] | e_gu [positions, 2*inter]
+  //   ws_b: hc_up [cap, hc_dim] | idx_qk [cap, idx_qk_rows]
+  ws_a : Tensor<f32, [?], Memory::HBM>,
+  ws_b : Tensor<f32, [?], Memory::HBM>,
+  hc_lo : Tensor<f32, [?, ?], Memory::HBM>,
+  hc_inject : Tensor<f32, [?, ?], Memory::HBM>,
+  x : Tensor<f32, [?, ?], Memory::HBM>,
+  block_out : Tensor<f32, [?, ?], Memory::HBM>,
+  y : Tensor<f32, [?, ?], Memory::HBM>,
+  q : Tensor<f32, [?, ?, ?], Memory::HBM>,
+  idx_q : Tensor<f32, [?, ?, ?], Memory::HBM>,
+  sel_tokens : Tensor<i32, [?, ?], Memory::HBM>,
+  dq : Tensor<f32, [?, ?, ?], Memory::HBM>,
+  dk : Tensor<f32, [?, ?, ?], Memory::HBM>,
+  dv : Tensor<f32, [?, ?, ?], Memory::HBM>,
+  beta : Tensor<f32, [?, ?], Memory::HBM>,
+  decay : Tensor<f32, [?, ?], Memory::HBM>,
+  o : Tensor<f32, [?, ?, ?, ?], Memory::HBM>,
+  ple_emb : Tensor<f32, [?, ?], Memory::HBM>,
+  router : Tensor<f32, [?, ?], Memory::HBM>,
+  ids : Tensor<i32, [?, ?], Memory::HBM>,
+  wts : Tensor<f32, [?, ?], Memory::HBM>,
+  e_rows : Tensor<i32, [?], Memory::HBM>,
+  e_ident : Tensor<i32, [?], Memory::HBM>,
+  e_bases : Tensor<i32, [?], Memory::HBM>,
+  e_slot_wt : Tensor<f32, [?], Memory::HBM>,
+  slot : Tensor<i32, [?], Memory::HBM>,
+  e_counts : Tensor<i32, [?], Memory::HBM>,
+  e_lane_counts : Tensor<i32, [?], Memory::HBM>,
+  e_h : Tensor<f32, [?, ?], Memory::HBM>,
+  e_out : Tensor<f32, [?, ?], Memory::HBM>,
+  s_gu : Tensor<f32, [?, ?], Memory::HBM>,
+  s_h : Tensor<f32, [?, ?], Memory::HBM>,
+  s_out : Tensor<f32, [?, ?], Memory::HBM>,
+  // Host scratch buffers.
+  embed_host : *mut f32,
+  ple_host : *mut f32,
+  ple_rows_host : *mut i64,
+  cpu_pf : CpuMoePrefillScratch,
+}
+
+pub fn new_prefill4(c: &Config, chunk: i32, num_workers: i32, has_cpu_moe: bool) -> Prefill4 {
+  assert(chunk > 0 && chunk % 16 == 0, "new_prefill4: chunk must be a multiple of 16");
+  let hidden = c.hidden_size;
+  let hc = c.hc_count;
+  let hc_dim = hc * hidden;
+  let lr = c.hc_lowrank;
+  let k = c.experts_per_token;
+  let experts = c.num_experts;
+  let inter = c.moe_intermediate_size;
+  let shared = c.shared_expert_inter;
+  let cap = ((chunk + 31) / 32) * 32;
+  let positions = pf4_expert_positions(c, chunk);
+  let qkv_rows = (2 * c.num_q_heads + 2 * c.num_kv_heads) * 256;
+  let in_rows = (2 * c.linear_k_heads + 2 * c.linear_v_heads) * 128 + 2 * c.linear_v_heads;
+  let proj_cols = i32::max(qkv_rows, in_rows);
+  let idx_qk_rows = (c.indexer_n_heads + c.indexer_kv_heads) * 128;
+  let kh = c.linear_k_heads;
+  let vh = c.linear_v_heads;
+  let ple_embed = if c.ple_layer_idx >= 0 { c.ple_embed_dim } else { 32 };
+  let ple_heads = if c.ple_layer_idx >= 0 {
+    (c.ple_ngram_size - 1) * c.ple_heads_per_ngram
+  } else {
+    1
+  };
+  let is_q4_exp = c.weight_format == FORMAT_Q4_0 || c.weight_format == FORMAT_Q4_0_Q6;
+  let tc_q4_moe = is_q4_exp && hidden % 32 == 0 && inter % 32 == 0;
+  let e_h_rows = if tc_q4_moe { 1 } else { positions };
+  let e_h_cols = if tc_q4_moe { 1 } else { inter };
+  let e_out_rows = if tc_q4_moe { 1 } else { positions };
+  let e_out_cols = if tc_q4_moe { 1 } else { hidden };
+  let has_stage = has_cpu_moe && tc_q4_moe;
+  let ws_a_len = i32::max(i32::max(cap * hc_dim, cap * proj_cols), positions * 2 * inter);
+  let ws_b_len = i32::max(cap * hc_dim, cap * idx_qk_rows);
+  let sel_cols = c.indexer_budget + c.indexer_compress_ratio;
+
+  let cpu_pf = if has_cpu_moe {
+    new_cpu_moe_prefill_scratch(num_workers, chunk, k, experts, hidden, inter)
+  } else {
+    new_cpu_moe_prefill_scratch(1, 1, 1, 1, 64, 32)
+  };
+  return Prefill4 {
+    chunk: chunk,
+    cap: cap,
+    positions: positions,
+    proj_cols: proj_cols,
+    has_cpu_moe: has_cpu_moe,
+    has_stage: has_stage,
+    tokens: transfer(Tensor<i32>([chunk]), Memory::HBM),
+    rows: transfer(Tensor<i32>([cap]), Memory::HBM),
+    zeros: transfer(Tensor<i32>([cap / 16]), Memory::HBM),
+    no_bias: transfer(Tensor<bf16>([1]), Memory::HBM),
+    res_hc: transfer(Tensor<f32>([cap, hc_dim]), Memory::HBM),
+    ws_a: transfer(Tensor<f32>([ws_a_len]), Memory::HBM),
+    ws_b: transfer(Tensor<f32>([ws_b_len]), Memory::HBM),
+    hc_lo: transfer(Tensor<f32>([cap, lr]), Memory::HBM),
+    hc_inject: transfer(Tensor<f32>([cap, hc]), Memory::HBM),
+    x: transfer(Tensor<f32>([cap, hidden]), Memory::HBM),
+    block_out: transfer(Tensor<f32>([cap, hidden]), Memory::HBM),
+    y: transfer(Tensor<f32>([cap, i32::max(c.num_q_heads * 256, vh * 128)]), Memory::HBM),
+    q: transfer(Tensor<f32>([chunk, c.num_q_heads, 256]), Memory::HBM),
+    idx_q: transfer(Tensor<f32>([chunk, c.indexer_n_heads, 128]), Memory::HBM),
+    sel_tokens: transfer(Tensor<i32>([chunk, sel_cols]), Memory::HBM),
+    dq: transfer(Tensor<f32>([chunk, kh, 128]), Memory::HBM),
+    dk: transfer(Tensor<f32>([chunk, kh, 128]), Memory::HBM),
+    dv: transfer(Tensor<f32>([chunk, vh, 128]), Memory::HBM),
+    beta: transfer(Tensor<f32>([chunk, vh]), Memory::HBM),
+    decay: transfer(Tensor<f32>([chunk, vh]), Memory::HBM),
+    o: transfer(Tensor<f32>([chunk, vh, 16, 8]), Memory::HBM),
+    ple_emb: transfer(Tensor<f32>([cap, ple_embed]), Memory::HBM),
+    router: transfer(Tensor<f32>([cap, ((experts + 1 + 63) / 64) * 64]), Memory::HBM),
+    ids: transfer(Tensor<i32>([chunk, k]), Memory::HBM),
+    wts: transfer(Tensor<f32>([chunk, k]), Memory::HBM),
+    e_rows: transfer(Tensor<i32>([positions]), Memory::HBM),
+    e_ident: transfer(Tensor<i32>([positions]), Memory::HBM),
+    e_bases: transfer(Tensor<i32>([positions / 16]), Memory::HBM),
+    e_slot_wt: transfer(Tensor<f32>([positions]), Memory::HBM),
+    slot: transfer(Tensor<i32>([chunk * k]), Memory::HBM),
+    e_counts: transfer(Tensor<i32>([experts]), Memory::HBM),
+    e_lane_counts: transfer(Tensor<i32>([experts * 32]), Memory::HBM),
+    e_h: transfer(Tensor<f32>([e_h_rows, e_h_cols]), Memory::HBM),
+    e_out: transfer(Tensor<f32>([e_out_rows, e_out_cols]), Memory::HBM),
+    s_gu: transfer(Tensor<f32>([cap, 2 * shared]), Memory::HBM),
+    s_h: transfer(Tensor<f32>([cap, shared]), Memory::HBM),
+    s_out: transfer(Tensor<f32>([cap, hidden]), Memory::HBM),
+    embed_host: unsafe {
+      malloc((i64::from(chunk) * i64::from(hidden) * 4) as usize)
+    },
+    ple_host: unsafe {
+      malloc((i64::from(chunk) * i64::from(ple_embed) * 4) as usize)
+    },
+    ple_rows_host: unsafe {
+      malloc((i64::from(chunk) * i64::from(ple_heads) * 8) as usize)
+    },
+    cpu_pf: cpu_pf,
+  };
+}
+
+pub fn free_prefill4(p: &Prefill4) -> void {
+  free_cpu_moe_prefill_scratch(&p.cpu_pf);
+  let p0 : *mut i8 = p.embed_host;
+  let p1 : *mut i8 = p.ple_host;
+  let p2 : *mut i8 = p.ple_rows_host;
+  unsafe { free(p0); free(p1); free(p2); }
+  return;
+}
+
+// ----------------------------------------------------------------- Tensor-Core Matmuls ---
+
+pkg fn pf4_dense_mm(
+  y: &mut Tensor<f32, [?, ?], Memory::HBM>,
+  m: &WeightMatrix,
+  x: &Tensor<f32, [?, ?], Memory::HBM>,
+  rows_idx: &Tensor<i32, [?], Memory::HBM>,
+  zeros: &Tensor<i32, [?], Memory::HBM>,
+  no_bias: &Tensor<bf16, [?], Memory::HBM>,
+  n: i32,
+  rows: i32,
+  cols: i32,
+  tiles: i32
+) -> void {
+  let x_stride = x.extent(1);
+  let y_stride = y.extent(1);
+  if m.dtype == U4 && cols % 32 == 0 && x_stride % 4 == 0 {
+    let stream = unsafe { vx_cuda_get_stream() };
+    unsafe {
+      vx_tc_mm_q4_dense(
+      y.as_mut_ptr(),
+      m.codes.as_ptr(),
+      m.group_scales.as_ptr(),
+      x.as_ptr(),
+      n,
+      rows,
+      cols,
+      x_stride,
+      y_stride,
+      stream
+      );
+    }
+    return;
+  }
+  if m.dtype == BF16 && cols % 32 == 0 && x_stride % 4 == 0 {
+    let stream = unsafe { vx_cuda_get_stream() };
+    unsafe {
+      vx_tc_mm_bf16_dense(
+      y.as_mut_ptr(),
+      m.bf16.as_ptr(),
+      x.as_ptr(),
+      n,
+      rows,
+      cols,
+      x_stride,
+      y_stride,
+      stream
+      );
+    }
+    return;
+  }
+  pf_mm(y, m, x, rows_idx, zeros, 0, no_bias, false, false, rows, cols, tiles);
+  return;
+}
+
+fn pf4_bf16_mm(
+  y: &mut Tensor<f32, [?, ?], Memory::HBM>,
+  w: &Tensor<bf16, [?], Memory::HBM>,
+  x: &Tensor<f32, [?, ?], Memory::HBM>,
+  rows_idx: &Tensor<i32, [?], Memory::HBM>,
+  zeros: &Tensor<i32, [?], Memory::HBM>,
+  no_bias: &Tensor<bf16, [?], Memory::HBM>,
+  n: i32,
+  rows: i32,
+  cols: i32,
+  tiles: i32
+) -> void {
+  let x_stride = x.extent(1);
+  let y_stride = y.extent(1);
+  if cols % 32 == 0 && x_stride % 4 == 0 {
+    let stream = unsafe { vx_cuda_get_stream() };
+    unsafe {
+      vx_tc_mm_bf16_dense(
+      y.as_mut_ptr(),
+      w.as_ptr(),
+      x.as_ptr(),
+      n,
+      rows,
+      cols,
+      x_stride,
+      y_stride,
+      stream
+      );
+    }
+    return;
+  }
+  pf_mm_bf16(y, w, x, rows_idx, zeros, 0, no_bias, false, false, rows, cols, tiles);
+  return;
+}
+
+// ------------------------------------------------------------------- Hyper-Connections ---
+
+pkg fn pf4_hc_init(
+  res_hc: &mut Tensor<f32, [?, ?], Memory::HBM>,
+  x: &Tensor<f32, [?, ?], Memory::HBM>,
+  n: i32,
+  hc: i32,
+  hidden: i32
+) -> void {
+  let hc_dim = hc * hidden;
+  spawn on(Topology::Device) {
+    for t in 0..n across blocks {
+      for b in 0..(hc_dim + 255) / 256 across blocks {
+        for l in 0..256 across lanes {
+          let i = b * 256 + l;
+          if i < hc_dim {
+            let d = i % hidden;
+            res_hc[t][i] = x[t][d];
+          }
+        }
+      }
+    }
+  }
+  return;
+}
+
+pkg fn pf4_grouped_rms_norm(
+  y: &mut Tensor<f32, [?, ?], Memory::HBM>,
+  x: &Tensor<f32, [?, ?], Memory::HBM>,
+  w: &Tensor<f32, [?], Memory::HBM>,
+  n: i32,
+  hc: i32,
+  hidden: i32,
+  eps: f32
+) -> void {
+  let groups = n * hc;
+  let mut y2 : Tensor<f32, [?, ?], Memory::HBM> = unsafe {
+    tensor_view_2d(y.as_mut_ptr(), groups, hidden)
+  };
+  let x2 : Tensor<f32, [?, ?], Memory::HBM> = unsafe {
+    tensor_view_2d(x.as_ptr(), groups, hidden)
+  };
+  spawn on(Topology::Device) {
+    for tg in 0..groups across blocks {
+      let mut part = unsafe { Tensor<f32, [256], Memory::SMEM>::uninit() };
+      let g = tg % hc;
+      for l in 0..256 across lanes {
+        let mut s : f32 = 0.0;
+        for j in 0..(hidden + 255) / 256 {
+          let i = j * 256 + l;
+          if i < hidden {
+            let v = x2[tg][i];
+            s = s + v * v;
+          }
+        }
+        part[l] = s;
+      }
+      let ss = lanes::sum(&part, 256);
+      let inv = 1.0 / (ss / (hidden as f32) + eps).sqrt();
+      for l in 0..256 across lanes {
+        for j in 0..(hidden + 255) / 256 {
+          if j * 256 + l < hidden {
+            y2[tg][j * 256 + l] = x2[tg][j * 256 + l] * inv * w[g * hidden + j * 256 + l];
+          }
+        }
+      }
+    }
+  }
+  return;
+}
+
+pkg fn pf4_hc_combine_and_norm(
+  y: &mut Tensor<f32, [?, ?], Memory::HBM>,
+  res_hc: &mut Tensor<f32, [?, ?], Memory::HBM>,
+  block_out: &Tensor<f32, [?, ?], Memory::HBM>,
+  inject: &Tensor<f32, [?, ?], Memory::HBM>,
+  w: &Tensor<f32, [?], Memory::HBM>,
+  n: i32,
+  hc: i32,
+  hidden: i32,
+  eps: f32
+) -> void {
+  let groups = n * hc;
+  let mut y2 : Tensor<f32, [?, ?], Memory::HBM> = unsafe {
+    tensor_view_2d(y.as_mut_ptr(), groups, hidden)
+  };
+  let mut r2 : Tensor<f32, [?, ?], Memory::HBM> = unsafe {
+    tensor_view_2d(res_hc.as_mut_ptr(), groups, hidden)
+  };
+  spawn on(Topology::Device) {
+    for tg in 0..groups across blocks {
+      let mut part = unsafe { Tensor<f32, [256], Memory::SMEM>::uninit() };
+      let t = tg / hc;
+      let g = tg - t * hc;
+      let inj = inject[t][g];
+      for l in 0..256 across lanes {
+        let mut s : f32 = 0.0;
+        for j in 0..(hidden + 255) / 256 {
+          if j * 256 + l < hidden {
+            let v = r2[tg][j * 256 + l] + inj * block_out[t][j * 256 + l];
+            r2[tg][j * 256 + l] = v;
+            s = s + v * v;
+          }
+        }
+        part[l] = s;
+      }
+      let ss = lanes::sum(&part, 256);
+      let inv = 1.0 / (ss / (hidden as f32) + eps).sqrt();
+      for l in 0..256 across lanes {
+        for j in 0..(hidden + 255) / 256 {
+          if j * 256 + l < hidden {
+            y2[tg][j * 256 + l] = r2[tg][j * 256 + l] * inv * w[g * hidden + j * 256 + l];
+          }
+        }
+      }
+    }
+  }
+  return;
+}
+
+pkg fn pf4_hc_combine(
+  res_hc: &mut Tensor<f32, [?, ?], Memory::HBM>,
+  block_out: &Tensor<f32, [?, ?], Memory::HBM>,
+  inject: &Tensor<f32, [?, ?], Memory::HBM>,
+  n: i32,
+  hc: i32,
+  hidden: i32
+) -> void {
+  let hc_dim = hc * hidden;
+  spawn on(Topology::Device) {
+    for t in 0..n across blocks {
+      for b in 0..(hc_dim + 255) / 256 across blocks {
+        for l in 0..256 across lanes {
+          let i = b * 256 + l;
+          if i < hc_dim {
+            let g = i / hidden;
+            let d = i - g * hidden;
+            res_hc[t][i] = res_hc[t][i] + inject[t][g] * block_out[t][d];
+          }
+        }
+      }
+    }
+  }
+  return;
+}
+
+pkg fn pf4_scale_silu(x: &mut Tensor<f32, [?, ?], Memory::HBM>, scale: f32, n: i32, dim: i32) -> void {
+  spawn on(Topology::Device) {
+    for t in 0..n across blocks {
+      for b in 0..(dim + 255) / 256 across blocks {
+        for l in 0..256 across lanes {
+          let i = b * 256 + l;
+          if i < dim {
+            let v = x[t][i] * scale;
+            x[t][i] = v / (1.0 + (0.0 - v).fast_exp());
+          }
+        }
+      }
+    }
+  }
+  return;
+}
+
+pkg fn pf4_hc_weighted_mean(
+  out: &mut Tensor<f32, [?, ?], Memory::HBM>,
+  xn: &Tensor<f32, [?, ?], Memory::HBM>,
+  gate_logits: &Tensor<f32, [?, ?], Memory::HBM>,
+  n: i32,
+  hc: i32,
+  hidden: i32
+) -> void {
+  let inv_hc = 1.0 / (hc as f32);
+  spawn on(Topology::Device) {
+    for t in 0..n across blocks {
+      for b in 0..(hidden + 255) / 256 across blocks {
+        for l in 0..256 across lanes {
+          let d = b * 256 + l;
+          if d < hidden {
+            let mut acc : f32 = 0.0;
+            for g in 0..hc {
+              let idx = g * hidden + d;
+              let gl = gate_logits[t][idx];
+              acc = acc + xn[t][idx] / (1.0 + (0.0 - gl).fast_exp());
+            }
+            out[t][d] = acc * inv_hc;
+          }
+        }
+      }
+    }
+  }
+  return;
+}
+
+pkg fn pf4_hc_inject_act(inject: &mut Tensor<f32, [?, ?], Memory::HBM>, n: i32, hc: i32) -> void {
+  let inv_hc = 1.0 / (hc as f32);
+  spawn on(Topology::Device) {
+    for t in 0..n across blocks {
+      for l in 0..32 across lanes {
+        if l < hc {
+          let v = inject[t][l] * inv_hc;
+          inject[t][l] = 2.0 / (1.0 + (0.0 - v).fast_exp());
+        }
+      }
+    }
+  }
+  return;
+}
+
+pkg fn pf4_hc_mix(
+  p: &mut Prefill4,
+  hc_w: &HyperConnWeights,
+  n: i32,
+  tiles: i32,
+  hc: i32,
+  lr: i32,
+  hidden: i32,
+  eps: f32,
+  combine_prev: bool
+) -> void {
+  let hc_dim = hc * hidden;
+  let mut hc_xn : Tensor<f32, [?, ?], Memory::HBM> = unsafe {
+    tensor_view_2d(p.ws_a.as_mut_ptr(), p.cap, hc_dim)
+  };
+  let mut hc_up : Tensor<f32, [?, ?], Memory::HBM> = unsafe {
+    tensor_view_2d(p.ws_b.as_mut_ptr(), p.cap, hc_dim)
+  };
+  if combine_prev {
+    pf4_hc_combine_and_norm(&mut hc_xn, &mut p.res_hc, &p.block_out, &p.hc_inject, &hc_w.norm, n, hc, hidden, eps);
+  } else {
+    pf4_grouped_rms_norm(&mut hc_xn, &p.res_hc, &hc_w.norm, n, hc, hidden, eps);
+  }
+  pf4_dense_mm(&mut p.hc_lo, &hc_w.down, &hc_xn, &p.rows, &p.zeros, &p.no_bias, n, lr, hc_dim, tiles);
+  pf4_scale_silu(&mut p.hc_lo, 1.0 / (hc as f32), n, lr);
+  pf4_dense_mm(&mut hc_up, &hc_w.up, &p.hc_lo, &p.rows, &p.zeros, &p.no_bias, n, hc_dim, lr, tiles);
+  pf4_hc_weighted_mean(&mut p.x, &hc_xn, &hc_up, n, hc, hidden);
+  pf4_bf16_mm(&mut p.hc_inject, &hc_w.inject, &hc_xn, &p.rows, &p.zeros, &p.no_bias, n, hc, hc_dim, tiles);
+  pf4_hc_inject_act(&mut p.hc_inject, n, hc);
+  return;
+}
+
+// ------------------------------------------------------------------------- PLE (Engram) ---
+
+/// Advances `ple_ctx` for `tokens[start .. start + n]`, prefetches all `n * ple_heads` rows,
+/// decodes them on host into `p.ple_host`, and copies in one H2D transfer into `p.ple_emb`.
+fn pf4_ple_upload_host(
+  w: &Qwen4Weights,
+  ple_ctx: &mut Vec<i64>,
+  e4m3_lut: &Vec<f32>,
+  p: &mut Prefill4,
+  tokens: &Vec<i32>,
+  start: i32,
+  n: i32
+) -> void {
+  let c = &w.config;
+  let ngram = c.ple_ngram_size;
+  let heads_per = c.ple_heads_per_ngram;
+  let ple_heads = (ngram - 1) * heads_per;
+  let ple_embed = c.ple_embed_dim;
+  let ple_hd = w.ple.ngram_head_dim;
+  let eos = c.eos_token_id as i64;
+  let ptr = w.ple.ngram_ptr;
+  let row_bytes = ple_row_bytes(&w.ple);
+
+  let ple_rows_h : *mut i64 = p.ple_rows_host;
+  // Pass 1: compute all n-gram row indices and issue async MADV_WILLNEED prefetches up front.
+  for t in 0..n {
+    let token_id = tokens[start + t];
+    let mut ctx = Vec<i64>::new();
+    ctx.push(token_id as i64);
+    let mut hit_eos = false;
+    for j in 1..ngram {
+      let prev_tok = ple_ctx.get(j - 1);
+      if hit_eos || prev_tok == eos {
+        ctx.push(eos);
+        hit_eos = true;
+      } else {
+        ctx.push(prev_tok);
+      }
+    }
+    let mut j = ngram - 2;
+    while j > 0 {
+      ple_ctx.set(j, ple_ctx.get(j - 1));
+      j = j - 1;
+    }
+    if ngram > 1 {
+      ple_ctx.set(0, token_id as i64);
+    }
+    for ng in 2..ngram + 1 {
+      let mut mixed = ctx.get(0) * w.ple.multipliers.get(0);
+      for k in 1..ng {
+        mixed = mixed ^ (ctx.get(k) * w.ple.multipliers.get(k));
+      }
+      for g in 0..heads_per {
+        let h = (ng - 2) * heads_per + g;
+        let row = (mixed % w.ple.head_vocab_sizes.get(h)) + w.ple.head_offsets.get(h);
+        assert(row >= 0 && row < w.ple.ngram_rows, "pf4_ple_upload_host: row out of bounds");
+        unsafe { ple_rows_h[i64::from(t * ple_heads + h)] = row; }
+        let byte_off = row * row_bytes;
+        let page_off = (byte_off / 4096) * 4096;
+        let span : i64 = if byte_off - page_off + row_bytes > 4096 { 8192 } else { 4096 };
+        unsafe {
+          let _ = madvise(offset_mut(ptr, page_off), span as usize, 3);
+        }
+      }
+    }
+  }
+
+  // Pass 2: decode all rows into contiguous host buffer and copy to GPU.
+  for t in 0..n {
+    for h in 0..ple_heads {
+      let row = unsafe { ple_rows_h[i64::from(t * ple_heads + h)] };
+      let dst_h : *mut f32 = offset_mut(p.ple_host, i64::from(t * ple_embed + h * ple_hd));
+      ple_decode_row_host(dst_h, &w.ple, row, e4m3_lut);
+    }
+  }
+  let dst_gpu : *mut i8 in Memory::HBM = p.ple_emb.as_mut_ptr();
+  let src_h : *const i8 = p.ple_host;
+  let bytes = (i64::from(n) * i64::from(ple_embed) * 4) as usize;
+  let _rc = unsafe {
+    cudaMemcpyAsync(dst_gpu, src_h, bytes, 1, vx_cuda_get_stream())
+  };
+  return;
+}
+
+/// Fused PLE key/query RMSNorm + signed-sqrt stream gate + conv_in RMSNorm.
+/// Reads `ple_k` from `ple_k_and_conv_in`, writes `gated` into `out_gated`, and overwrites
+/// `ple_k_and_conv_in` in-place with `norm_conv(gated)` after the block-wide reduction barriers.
+pkg fn pf4_ple_gate_and_norm_conv(
+  out_gated: &mut Tensor<f32, [?, ?], Memory::HBM>,
+  ple_k_and_conv_in: &mut Tensor<f32, [?, ?], Memory::HBM>,
+  res_hc: &Tensor<f32, [?, ?], Memory::HBM>,
+  ple_v: &Tensor<f32, [?, ?], Memory::HBM>,
+  norm_key: &Tensor<f32, [?], Memory::HBM>,
+  norm_query: &Tensor<f32, [?], Memory::HBM>,
+  norm_conv: &Tensor<f32, [?], Memory::HBM>,
+  n: i32,
+  hc: i32,
+  hidden: i32,
+  eps: f32
+) -> void {
+  let groups = n * hc;
+  let inv_sqrt_h = 1.0 / (hidden as f32).sqrt();
+  let mut g2 : Tensor<f32, [?, ?], Memory::HBM> = unsafe {
+    tensor_view_2d(out_gated.as_mut_ptr(), groups, hidden)
+  };
+  let mut k2 : Tensor<f32, [?, ?], Memory::HBM> = unsafe {
+    tensor_view_2d(ple_k_and_conv_in.as_mut_ptr(), groups, hidden)
+  };
+  let q2 : Tensor<f32, [?, ?], Memory::HBM> = unsafe {
+    tensor_view_2d(res_hc.as_ptr(), groups, hidden)
+  };
+  spawn on(Topology::Device) {
+    for tg in 0..groups across blocks {
+      let mut pk = unsafe { Tensor<f32, [256], Memory::SMEM>::uninit() };
+      let mut pq = unsafe { Tensor<f32, [256], Memory::SMEM>::uninit() };
+      let mut pd = unsafe { Tensor<f32, [256], Memory::SMEM>::uninit() };
+      let t = tg / hc;
+      let g = tg - t * hc;
+      let wbase = g * hidden;
+      for l in 0..256 across lanes {
+        let mut sk : f32 = 0.0;
+        let mut sq : f32 = 0.0;
+        for j in 0..(hidden + 255) / 256 {
+          let i = j * 256 + l;
+          if i < hidden {
+            let kv = k2[tg][i];
+            let qv = q2[tg][i];
+            sk = sk + kv * kv;
+            sq = sq + qv * qv;
+          }
+        }
+        pk[l] = sk;
+        pq[l] = sq;
+      }
+      let ssk = lanes::sum(&pk, 256);
+      let ssq = lanes::sum(&pq, 256);
+      let inv_k = 1.0 / (ssk / (hidden as f32) + eps).sqrt();
+      let inv_q = 1.0 / (ssq / (hidden as f32) + eps).sqrt();
+      for l in 0..256 across lanes {
+        let mut sd : f32 = 0.0;
+        let mut sv : f32 = 0.0;
+        for j in 0..(hidden + 255) / 256 {
+          let i = j * 256 + l;
+          if i < hidden {
+            let kn = k2[tg][i] * inv_k * norm_key[wbase + i];
+            let qn = q2[tg][i] * inv_q * norm_query[wbase + i];
+            sd = sd + kn * qn;
+            let vv = ple_v[t][i];
+            sv = sv + vv * vv;
+          }
+        }
+        pd[l] = sd;
+        pk[l] = sv;
+      }
+      let dot_raw = lanes::sum(&pd, 256);
+      let vss = lanes::sum(&pk, 256);
+      let dot = dot_raw * inv_sqrt_h;
+      let mut ab = dot;
+      if ab < 0.0 {
+        ab = 0.0 - ab;
+      }
+      if ab < 0.000001 {
+        ab = 0.000001;
+      }
+      let mut sg = ab.sqrt();
+      if dot < 0.0 {
+        sg = 0.0 - sg;
+      } else if dot == 0.0 {
+        sg = 0.0;
+      }
+      let gate = 1.0 / (1.0 + (0.0 - sg).fast_exp());
+      let gated_ss = vss * gate * gate;
+      let inv_c = 1.0 / (gated_ss / (hidden as f32) + eps).sqrt();
+      for l in 0..256 across lanes {
+        for j in 0..(hidden + 255) / 256 {
+          if j * 256 + l < hidden {
+            let gv = gate * ple_v[t][j * 256 + l];
+            g2[tg][j * 256 + l] = gv;
+            k2[tg][j * 256 + l] = gv * inv_c * norm_conv[wbase + j * 256 + l];
+          }
+        }
+      }
+    }
+  }
+  return;
+}
+
+/// Parallel dilated causal depthwise conv1d + SiLU + residual add into `res_hc` over all `n` tokens,
+/// followed by updating `conv_state` to the last `(kernel - 1) * dilation` values.
+fn pf4_ple_dilated_conv_add(
+  res_hc: &mut Tensor<f32, [?, ?], Memory::HBM>,
+  conv_state: &mut Tensor<f32, [?, ?], Memory::HBM>,
+  gated: &Tensor<f32, [?, ?], Memory::HBM>,
+  conv_in: &Tensor<f32, [?, ?], Memory::HBM>,
+  conv_w: &Tensor<f32, [?], Memory::HBM>,
+  n: i32,
+  hc_dim: i32,
+  kernel: i32,
+  dilation: i32
+) -> void {
+  let state_len = (kernel - 1) * dilation;
+  spawn on(Topology::Device) {
+    for t in 0..n across blocks {
+      for b in 0..(hc_dim + 255) / 256 across blocks {
+        for l in 0..256 across lanes {
+          let c = b * 256 + l;
+          if c < hc_dim {
+            let mut acc = conv_w[c * kernel + (kernel - 1)] * conv_in[t][c];
+            for j in 0..kernel - 1 {
+              let src_t = t - (kernel - 1 - j) * dilation;
+              let mut xv : f32 = 0.0;
+              if src_t >= 0 {
+                xv = conv_in[src_t][c];
+              } else {
+                xv = conv_state[c][state_len + src_t];
+              }
+              acc = acc + conv_w[c * kernel + j] * xv;
+            }
+            let act = acc / (1.0 + (0.0 - acc).fast_exp());
+            res_hc[t][c] = res_hc[t][c] + gated[t][c] + act;
+          }
+        }
+      }
+    }
+  }
+  assert(state_len <= 32, "pf4_ple_dilated_conv_add: state_len exceeds 32");
+  spawn on(Topology::Device) {
+    for b in 0..(hc_dim + 255) / 256 across blocks {
+      for l in 0..256 across lanes {
+        let c = b * 256 + l;
+        if c < hc_dim {
+          let mut tmp = unsafe { Tensor<f32, [32]>::uninit() };
+          for j in 0..state_len {
+            let src_t = n - state_len + j;
+            if src_t >= 0 {
+              tmp[j] = conv_in[src_t][c];
+            } else {
+              tmp[j] = conv_state[c][state_len + src_t];
+            }
+          }
+          for j in 0..state_len {
+            conv_state[c][j] = tmp[j];
+          }
+        }
+      }
+    }
+  }
+  return;
+}
+
+// ----------------------------------------------------------------- DeltaNet & QSA Attn ---
+
+/// Batched DeltaNet output norm with sigmoid gate (Qwen4 uses `sigmoid(z)` instead of `silu(z)`).
+fn pf4_dn_gated_norm_sigmoid(
+  y: &mut Tensor<f32, [?, ?], Memory::HBM>,
+  o: &Tensor<f32, [?, ?, ?, ?], Memory::HBM>,
+  proj: &Tensor<f32, [?, ?], Memory::HBM>,
+  norm: &Tensor<f32, [?], Memory::HBM>,
+  z_at: i32,
+  n: i32,
+  v_heads: i32,
+  eps: f32
+) -> void {
+  spawn on(Topology::Device) {
+    for t in 0..n across blocks {
+      for h in 0..v_heads across blocks {
+        let mut part = unsafe { Tensor<f32, [128], Memory::SMEM>::uninit() };
+        for i in 0..128 across lanes {
+          let a = o[t][h][i / 8][i % 8];
+          part[i] = a * a;
+        }
+        let ss = lanes::sum(&part, 128);
+        let inv = 1.0 / (ss / 128.0 + eps).sqrt();
+        for i in 0..128 across lanes {
+          let z = proj[t][z_at + h * 128 + i];
+          y[t][h * 128 + i] = o[t][h][i / 8][i % 8] * inv * norm[i] / (1.0 + (0.0 - z).fast_exp());
+        }
+      }
+    }
+  }
+  return;
+}
+
+/// Updates `idx_pooled_k` for every compression group completed in `[start, start + n)` and
+/// updates `idx_tail` with any incomplete trailing tokens.
+pkg fn pf4_qsa_pool_k(
+  idx_tail: &mut Tensor<f32, [?, ?], Memory::HBM>,
+  idx_pooled_k: &mut Tensor<f32, [?, ?], Memory::HBM>,
+  idx_qk: &Tensor<f32, [?, ?], Memory::HBM>,
+  idx_k_norm: &Tensor<f32, [?], Memory::HBM>,
+  cos: &Tensor<f32, [?, ?], Memory::HBM>,
+  sin: &Tensor<f32, [?, ?], Memory::HBM>,
+  start: i32,
+  n: i32,
+  idx_q_heads: i32,
+  rot: i32,
+  cr: i32,
+  eps: f32
+) -> void {
+  let half = rot / 2;
+  let k_off = idx_q_heads * 128;
+  let g_first = start / cr;
+  let g_end = (start + n) / cr;
+  let ng = g_end - g_first;
+  if ng > 0 {
+    spawn on(Topology::Device) {
+      for gi in 0..ng across blocks {
+        let mut x = unsafe { Tensor<f32, [128], Memory::SMEM>::uninit() };
+        let mut part = unsafe { Tensor<f32, [128], Memory::SMEM>::uninit() };
+        let g = g_first + gi;
+        let g_start = g * cr;
+        for i in 0..128 across lanes {
+          let mut sum : f32 = 0.0;
+          for o in 0..cr {
+            let p_abs = g_start + o;
+            if p_abs < start {
+              sum = sum + idx_tail[o][i];
+            } else {
+              sum = sum + idx_qk[p_abs - start][k_off + i];
+            }
+          }
+          let a = sum / (cr as f32);
+          x[i] = a;
+          part[i] = a * a;
+        }
+        let ss = lanes::sum(&part, 128);
+        let inv = 1.0 / (ss / 128.0 + eps).sqrt();
+        for i in 0..128 across lanes {
+          let a = x[i] * inv * idx_k_norm[i];
+          let mut r = a;
+          if i < rot {
+            let mut j = i;
+            let mut sign : f32 = -1.0;
+            let mut partner = i + half;
+            if i >= half {
+              j = i - half;
+              sign = 1.0;
+              partner = i - half;
+            }
+            let b = x[partner] * inv * idx_k_norm[partner];
+            r = a * cos[g_start][j] + sign * b * sin[g_start][j];
+          }
+          idx_pooled_k[g][i] = r;
+        }
+      }
+    }
+  }
+  let tail_start = g_end * cr;
+  let tail_len = start + n - tail_start;
+  if tail_len > 0 {
+    spawn on(Topology::Device) {
+      for b in 0..1 across blocks {
+        for i in 0..128 across lanes {
+          for o in 0..tail_len {
+            let p_abs = tail_start + o;
+            if p_abs >= start {
+              idx_tail[o][i] = idx_qk[p_abs - start][k_off + i];
+            }
+          }
+        }
+      }
+    }
+  }
+  return;
+}
+
+/// Batched RMSNorm + partial RoPE on indexer Q (only invoked when `start + n > budget`).
+pkg fn pf4_qsa_norm_rope_q(
+  idx_q: &mut Tensor<f32, [?, ?, ?], Memory::HBM>,
+  idx_qk: &Tensor<f32, [?, ?], Memory::HBM>,
+  idx_q_norm: &Tensor<f32, [?], Memory::HBM>,
+  cos: &Tensor<f32, [?, ?], Memory::HBM>,
+  sin: &Tensor<f32, [?, ?], Memory::HBM>,
+  start: i32,
+  n: i32,
+  idx_q_heads: i32,
+  rot: i32,
+  eps: f32
+) -> void {
+  let half = rot / 2;
+  spawn on(Topology::Device) {
+    for t in 0..n across blocks {
+      for h in 0..idx_q_heads across blocks {
+        let mut x = unsafe { Tensor<f32, [128], Memory::SMEM>::uninit() };
+        let mut part = unsafe { Tensor<f32, [128], Memory::SMEM>::uninit() };
+        let pos = start + t;
+        for i in 0..128 across lanes {
+          let a = idx_qk[t][h * 128 + i];
+          x[i] = a;
+          part[i] = a * a;
+        }
+        let ss = lanes::sum(&part, 128);
+        let inv = 1.0 / (ss / 128.0 + eps).sqrt();
+        for i in 0..128 across lanes {
+          let a = x[i] * inv * idx_q_norm[i];
+          let mut r = a;
+          if i < rot {
+            let mut j = i;
+            let mut sign : f32 = -1.0;
+            let mut partner = i + half;
+            if i >= half {
+              j = i - half;
+              sign = 1.0;
+              partner = i - half;
+            }
+            let b = x[partner] * inv * idx_q_norm[partner];
+            r = a * cos[pos][j] + sign * b * sin[pos][j];
+          }
+          idx_q[t][h][i] = r;
+        }
+      }
+    }
+  }
+  return;
+}
+
+fn pf4_load_sparse_token_inputs(
+  s_q: &mut Tensor<f32, [?, ?], Memory::HBM>,
+  s_idx_q: &mut Tensor<f32, [?, ?], Memory::HBM>,
+  s_proj: &mut Tensor<f32, [?], Memory::HBM>,
+  p_q: &Tensor<f32, [?, ?, ?], Memory::HBM>,
+  p_idx_q: &Tensor<f32, [?, ?, ?], Memory::HBM>,
+  p_proj: &Tensor<f32, [?, ?], Memory::HBM>,
+  t: i32,
+  q_heads: i32,
+  idx_q_heads: i32,
+  gate_at: i32
+) -> void {
+  spawn on(Topology::Device) {
+    for h in 0..q_heads across blocks {
+      for i in 0..256 across lanes {
+        s_q[h][i] = p_q[t][h][i];
+        s_proj[gate_at + h * 256 + i] = p_proj[t][gate_at + h * 256 + i];
+      }
+    }
+  }
+  spawn on(Topology::Device) {
+    for h in 0..idx_q_heads across blocks {
+      for i in 0..128 across lanes {
+        s_idx_q[h][i] = p_idx_q[t][h][i];
+      }
+    }
+  }
+  return;
+}
+
+fn pf4_store_sparse_token_out(
+  p_y: &mut Tensor<f32, [?, ?], Memory::HBM>,
+  s_y: &Tensor<f32, [?], Memory::HBM>,
+  t: i32,
+  dim: i32
+) -> void {
+  spawn on(Topology::Device) {
+    for b in 0..(dim + 255) / 256 across blocks {
+      for l in 0..256 across lanes {
+        let i = b * 256 + l;
+        if i < dim {
+          p_y[t][i] = s_y[i];
+        }
+      }
+    }
+  }
+  return;
+}
+
+// ------------------------------------------------------------------ MoE (GPU & Hybrid) ---
+
+/// 16-padded expert placement (halves padding vs 32-padded `pf_place_experts` for `pf_mm_q4`).
+fn pf4_place_experts_16(
+  rows: &Tensor<i32, [?], Memory::HBM>,
+  slot: &Tensor<i32, [?], Memory::HBM>,
+  counts: &Tensor<i32, [?], Memory::HBM>,
+  lane_counts: &Tensor<i32, [?], Memory::HBM>,
+  ids: &Tensor<i32, [?, ?], Memory::HBM>,
+  n: i32,
+  k: i32,
+  experts: i32
+) -> void {
+  let span = (n + 31) / 32;
+  spawn on(Topology::Device) {
+    for e in 0..experts across blocks {
+      for l in 0..32 across lanes {
+        let mut first = 0;
+        for f in 0..e {
+          first = first + ((counts[f] + 15) / 16) * 16;
+        }
+        let mut at = first;
+        for i in 0..l {
+          at = at + lane_counts[e * 32 + i];
+        }
+        for i in 0..span {
+          let t = l * span + i;
+          if t < n {
+            for j in 0..k {
+              if ids[t][j] == e {
+                atomic_store_i32(rows, at, t, AtomicOrdering::Relaxed);
+                atomic_store_i32(slot, t * k + j, at, AtomicOrdering::Relaxed);
+                at = at + 1;
+              }
+            }
+          }
+        }
+        if l == 31 {
+          let end = first + ((counts[e] + 15) / 16) * 16;
+          while at < end {
+            atomic_store_i32(rows, at, -1, AtomicOrdering::Relaxed);
+            at = at + 1;
+          }
+        }
+      }
+    }
+  }
+  return;
+}
+
+fn pf4_expert_bases_16(
+  bases: &mut Tensor<i32, [?], Memory::HBM>,
+  counts: &Tensor<i32, [?], Memory::HBM>,
+  experts: i32,
+  tiles: i32
+) -> void {
+  spawn on(Topology::Device) {
+    for tb in 0..tiles across blocks {
+      for l in 0..1 across lanes {
+        let mut end = 0;
+        let mut base = -1;
+        for e in 0..experts {
+          end = end + ((counts[e] + 15) / 16) * 16;
+          if base < 0 && tb * 16 < end {
+            base = e;
+          }
+        }
+        bases[tb + l] = base;
+      }
+    }
+  }
+  return;
+}
+
+/// Fused routed-expert weighted combine + gated shared expert write into `block_out`.
+fn pf4_combine_and_shared(
+  block_out: &mut Tensor<f32, [?, ?], Memory::HBM>,
+  e_out: &Tensor<f32, [?, ?], Memory::HBM>,
+  wts: &Tensor<f32, [?, ?], Memory::HBM>,
+  slot: &Tensor<i32, [?], Memory::HBM>,
+  s_out: &Tensor<f32, [?, ?], Memory::HBM>,
+  router: &Tensor<f32, [?, ?], Memory::HBM>,
+  gate_idx: i32,
+  n: i32,
+  k: i32,
+  dim: i32
+) -> void {
+  spawn on(Topology::Device) {
+    for t in 0..n across blocks {
+      for b in 0..(dim + 255) / 256 across blocks {
+        for l in 0..256 across lanes {
+          let i = b * 256 + l;
+          if i < dim {
+            let g = 1.0 / (1.0 + (0.0 - router[t][gate_idx]).fast_exp());
+            let mut acc = g * s_out[t][i];
+            for j in 0..k {
+              acc = acc + wts[t][j] * e_out[slot[t * k + j]][i];
+            }
+            block_out[t][i] = acc;
+          }
+        }
+      }
+    }
+  }
+  return;
+}
+
+pkg fn pf4_write_shared(
+  block_out: &mut Tensor<f32, [?, ?], Memory::HBM>,
+  s_out: &Tensor<f32, [?, ?], Memory::HBM>,
+  router: &Tensor<f32, [?, ?], Memory::HBM>,
+  gate_idx: i32,
+  n: i32,
+  dim: i32
+) -> void {
+  spawn on(Topology::Device) {
+    for t in 0..n across blocks {
+      for b in 0..(dim + 255) / 256 across blocks {
+        for l in 0..256 across lanes {
+          let i = b * 256 + l;
+          if i < dim {
+            let g = 1.0 / (1.0 + (0.0 - router[t][gate_idx]).fast_exp());
+            block_out[t][i] = g * s_out[t][i];
+          }
+        }
+      }
+    }
+  }
+  return;
+}
+
+fn pf4_fill_slot_wts(
+  e_slot_wt: &mut Tensor<f32, [?], Memory::HBM>,
+  e_rows: &Tensor<i32, [?], Memory::HBM>,
+  e_bases: &Tensor<i32, [?], Memory::HBM>,
+  ids: &Tensor<i32, [?, ?], Memory::HBM>,
+  wts: &Tensor<f32, [?, ?], Memory::HBM>,
+  positions: i32,
+  k: i32
+) -> void {
+  spawn on(Topology::Device) {
+    for b in 0..(positions + 255) / 256 across blocks {
+      for l in 0..256 across lanes {
+        let pos = b * 256 + l;
+        if pos < positions {
+          let t = e_rows[pos];
+          let mut wt : f32 = 0.0;
+          if t >= 0 {
+            let e = e_bases[pos / 16];
+            for j in 0..k {
+              if ids[t][j] == e {
+                wt = wts[t][j];
+              }
+            }
+          }
+          e_slot_wt[pos] = wt;
+        }
+      }
+    }
+  }
+  return;
+}
+
+pkg fn pf4_add_2d(
+  dst: &mut Tensor<f32, [?, ?], Memory::HBM>,
+  src: &Tensor<f32, [?, ?], Memory::HBM>,
+  n: i32,
+  dim: i32
+) -> void {
+  spawn on(Topology::Device) {
+    for t in 0..n across blocks {
+      for b in 0..(dim + 255) / 256 across blocks {
+        for l in 0..256 across lanes {
+          let i = b * 256 + l;
+          if i < dim {
+            dst[t][i] = dst[t][i] + src[t][i];
+          }
+        }
+      }
+    }
+  }
+  return;
+}
+
+/// Evaluates batched Qwen4 MoE (routed + shared) into `p.block_out[0..n, 0..hidden]`.
+/// GPU-resident layers run 100% on GPU Tensor Cores (`vx_tc_mm_q4_moe` + fused `atomicAdd`).
+/// CPU-offloaded layers run a hybrid split (CPU AVX-512 BF16 workers on experts `0..split`
+/// overlapped with PCIe-streamed GPU Tensor Cores on experts `split..num_experts`) for large
+/// Q4 chunks, or pure CPU workers for small chunks / BF16 / FP8.
+pkg fn pf4_moe(
+  p: &mut Prefill4,
+  pool: &CpuMoePool,
+  layer: &Qwen4Layer,
+  c: &Config,
+  n: i32,
+  tiles: i32
+) -> void {
+  let k = c.experts_per_token;
+  let experts = c.num_experts;
+  let inter = c.moe_intermediate_size;
+  let shared = c.shared_expert_inter;
+  let hidden = c.hidden_size;
+
+  pf4_bf16_mm(&mut p.router, &layer.router, &p.x, &p.rows, &p.zeros, &p.no_bias, n, experts + 1, hidden, tiles);
+  pf_top_k(&mut p.ids, &mut p.wts, &p.router, n, experts, k);
+
+  if !layer.cpu_moe {
+    let mut e_gu : Tensor<f32, [?, ?], Memory::HBM> = unsafe {
+      tensor_view_2d(p.ws_a.as_mut_ptr(), p.positions, 2 * inter)
+    };
+    let e_tiles = p.e_rows.len() / 16;
+    pf_count_experts(&mut p.e_counts, &mut p.e_lane_counts, &p.ids, n, k, experts);
+    pf4_place_experts_16(&p.e_rows, &p.slot, &p.e_counts, &p.e_lane_counts, &p.ids, n, k, experts);
+    pf4_expert_bases_16(&mut p.e_bases, &p.e_counts, experts, e_tiles);
+    pf_live_positions(&mut p.e_ident, &p.e_rows);
+    pf4_dense_mm(&mut p.s_gu, &layer.shared_gate_up, &p.x, &p.rows, &p.zeros, &p.no_bias, n, 2 * shared, hidden, tiles);
+    pf_silu_mul(&mut p.s_h, &p.s_gu, n, shared);
+    pf4_dense_mm(&mut p.s_out, &layer.shared_down, &p.s_h, &p.rows, &p.zeros, &p.no_bias, n, hidden, shared, tiles);
+    if layer.gate_up.dtype == U4 && hidden % 32 == 0 && inter % 32 == 0 {
+      pf4_write_shared(&mut p.block_out, &p.s_out, &p.router, experts, n, hidden);
+      pf4_fill_slot_wts(&mut p.e_slot_wt, &p.e_rows, &p.e_bases, &p.ids, &p.wts, e_tiles * 16, k);
+      let stream = unsafe { vx_cuda_get_stream() };
+      unsafe {
+        vx_tc_mm_q4_moe(
+        p.ws_a.as_mut_ptr(),
+        layer.gate_up.codes.as_ptr(),
+        layer.gate_up.group_scales.as_ptr(),
+        p.x.as_ptr(),
+        p.e_rows.as_ptr(),
+        p.e_bases.as_ptr(),
+        2 * inter,
+        2 * inter,
+        hidden,
+        p.x.extent(1),
+        2 * inter,
+        e_tiles,
+        stream
+        );
+      }
+      unsafe {
+        vx_silu_mul_live_inplace(p.ws_a.as_mut_ptr(), p.e_ident.as_ptr(), e_tiles * 16, inter, 2 * inter, stream);
+      }
+      unsafe {
+        vx_tc_moe_down_q4_accum(
+        p.block_out.as_mut_ptr(),
+        layer.down.codes.as_ptr(),
+        layer.down.group_scales.as_ptr(),
+        p.ws_a.as_ptr(),
+        p.e_ident.as_ptr(),
+        p.e_bases.as_ptr(),
+        p.e_rows.as_ptr(),
+        p.e_slot_wt.as_ptr(),
+        hidden,
+        hidden,
+        inter,
+        2 * inter,
+        p.block_out.extent(1),
+        e_tiles,
+        stream
+        );
+      }
+    } else {
+      pf_mm(&mut e_gu, &layer.gate_up, &p.x, &p.e_rows, &p.e_bases, 2 * inter, &p.no_bias, false, false, 2 * inter, hidden, e_tiles);
+      pf_silu_mul_live(&mut p.e_h, &e_gu, &p.e_ident, e_tiles * 16, inter);
+      pf_mm(&mut p.e_out, &layer.down, &p.e_h, &p.e_ident, &p.e_bases, hidden, &p.no_bias, false, false, hidden, inter, e_tiles);
+      pf4_combine_and_shared(&mut p.block_out, &p.e_out, &p.wts, &p.slot, &p.s_out, &p.router, experts, n, k, hidden);
+    }
+    return;
+  }
+
+  // CPU-offloaded MoE layer: copy x, ids, wts to host, then overlap GPU shared expert with CPU prep.
+  let x_dst : *mut i8 = p.cpu_pf.x_host;
+  let x_src : *const i8 in Memory::HBM = p.x.as_ptr();
+  let ids_dst : *mut i8 = p.cpu_pf.ids_host;
+  let ids_src : *const i8 in Memory::HBM = p.ids.as_ptr();
+  let wts_dst : *mut i8 = p.cpu_pf.wts_host;
+  let wts_src : *const i8 in Memory::HBM = p.wts.as_ptr();
+  let _c0 = unsafe {
+    cudaMemcpy(x_dst, x_src, (i64::from(n) * i64::from(hidden) * 4) as usize, 2)
+  };
+  let _c1 = unsafe {
+    cudaMemcpy(ids_dst, ids_src, (i64::from(n) * i64::from(k) * 4) as usize, 2)
+  };
+  let _c2 = unsafe {
+    cudaMemcpy(wts_dst, wts_src, (i64::from(n) * i64::from(k) * 4) as usize, 2)
+  };
+
+  // Launch GPU shared expert immediately so it runs asynchronously while CPU groups & converts to BF16.
+  pf4_dense_mm(&mut p.s_gu, &layer.shared_gate_up, &p.x, &p.rows, &p.zeros, &p.no_bias, n, 2 * shared, hidden, tiles);
+  pf_silu_mul(&mut p.s_h, &p.s_gu, n, shared);
+  pf4_dense_mm(&mut p.s_out, &layer.shared_down, &p.s_h, &p.rows, &p.zeros, &p.no_bias, n, hidden, shared, tiles);
+  pf4_write_shared(&mut p.block_out, &p.s_out, &p.router, experts, n, hidden);
+
+  let can_bf16 = layer.cpu_gate_up.dtype == U4 && hidden % 32 == 0 && inter % 32 == 0;
+  let active_n = cpu_moe_prefill_prepare(&p.cpu_pf, n, k, experts, hidden, can_bf16);
+  if active_n <= 0 {
+    return;
+  }
+
+  let use_hybrid = p.has_stage && can_bf16 && n >= 64 && experts >= 32 && pool.num_workers > 1;
+  if !use_hybrid {
+    cpu_moe_prefill_launch_bg(pool, &p.cpu_pf, layer, n, 0, active_n, k, inter, hidden, experts);
+    cpu_moe_prefill_finish(pool, &p.cpu_pf, n, hidden, true);
+    let dst_s : *mut i8 in Memory::HBM = p.s_out.as_mut_ptr();
+    let src_o : *const i8 = p.cpu_pf.out_host;
+    let _h2d = unsafe {
+      cudaMemcpyAsync(dst_s, src_o, (i64::from(n) * i64::from(hidden) * 4) as usize, 1, vx_cuda_get_stream())
+    };
+    pf4_add_2d(&mut p.block_out, &p.s_out, n, hidden);
+    return;
+  }
+
+  // Skew-aware hybrid CPU + GPU-streamed split:
+  // `active_exps[0..active_n)` is sorted ascending by token count `m` (zero-token experts omitted).
+  // CPU AVX-512 BF16 workers take lightweight experts `0..split` (memory-bandwidth bound), while
+  // double-buffered pinned DMA streams heavyweight experts `split..active_n` to GPU Tensor Cores.
+  let active_p : *const i32 = p.cpu_pf.active_exps as *const i32;
+  let offs_p : *const i32 = p.cpu_pf.exp_offs as *const i32;
+  let mut split = 0;
+  let mut cpu_tokens = 0;
+  while split < active_n {
+    let e = unsafe { active_p[i64::from(split)] };
+    let m = unsafe { offs_p[i64::from(e + 1)] - offs_p[i64::from(e)] };
+    let next_cpu_cost = (split + 1) * 35 + (cpu_tokens + m) * 3;
+    let next_gpu_cost = (active_n - split - 1) * 80;
+    if next_cpu_cost > next_gpu_cost {
+      break;
+    }
+    cpu_tokens = cpu_tokens + m;
+    split = split + 1;
+  }
+  let split_env = unsafe { getenv("VX_HYBRID_SPLIT") };
+  if !is_null(split_env) {
+    let sv = unsafe { atoi(split_env) };
+    if sv >= 0 && sv <= active_n {
+      split = sv;
+    }
+  }
+  if split > 0 {
+    cpu_moe_prefill_launch_bg(pool, &p.cpu_pf, layer, n, 0, split, k, inter, hidden, experts);
+  }
+
+  let stream = unsafe { vx_cuda_get_stream() };
+  if split < active_n {
+    let gu_stride = 2 * inter;
+    if !is_null_mut(layer.pinned_experts) {
+      unsafe {
+        vx_tc_moe_stream_range_pinned(
+        p.block_out.as_mut_ptr(),
+        p.ws_a.as_mut_ptr(),
+        p.ws_a.as_mut_ptr(),
+        p.x.as_ptr(),
+        layer.pinned_experts as *const u8,
+        p.cpu_pf.active_exps as *const i32,
+        p.cpu_pf.exp_offs as *const i32,
+        p.cpu_pf.exp_toks as *const i32,
+        p.cpu_pf.exp_wts as *const f32,
+        split,
+        active_n,
+        inter,
+        hidden,
+        p.x.extent(1),
+        p.block_out.extent(1),
+        gu_stride,
+        gu_stride,
+        p.positions,
+        stream
+        );
+      }
+    } else {
+      unsafe {
+        vx_tc_moe_stream_range(
+        p.block_out.as_mut_ptr(),
+        p.ws_a.as_mut_ptr(),
+        p.ws_a.as_mut_ptr(),
+        p.x.as_ptr(),
+        layer.cpu_gate_up.codes_ptr,
+        layer.cpu_gate_up.group_scales_ptr,
+        layer.cpu_down.codes_ptr,
+        layer.cpu_down.group_scales_ptr,
+        p.cpu_pf.active_exps as *const i32,
+        p.cpu_pf.exp_offs as *const i32,
+        p.cpu_pf.exp_toks as *const i32,
+        p.cpu_pf.exp_wts as *const f32,
+        split,
+        active_n,
+        inter,
+        hidden,
+        p.x.extent(1),
+        p.block_out.extent(1),
+        gu_stride,
+        gu_stride,
+        p.positions,
+        stream
+        );
+      }
+    }
+  }
+
+  // Wait for CPU workers to finish experts [0, split) (worker 0 lazily steals leftovers), reduce, add.
+  if split > 0 {
+    cpu_moe_prefill_finish(pool, &p.cpu_pf, n, hidden, true);
+    let dst_s : *mut i8 in Memory::HBM = p.s_out.as_mut_ptr();
+    let src_o : *const i8 = p.cpu_pf.out_host;
+    let _h2d = unsafe {
+      cudaMemcpyAsync(dst_s, src_o, (i64::from(n) * i64::from(hidden) * 4) as usize, 1, stream)
+    };
+    pf4_add_2d(&mut p.block_out, &p.s_out, n, hidden);
+  }
+  return;
+}
+
+// ------------------------------------------------------------------------------- chunk ---
+
+pkg fn pf4_chunk(
+  w: &Qwen4Weights,
+  s: &mut Qwen4State,
+  pool: &CpuMoePool,
+  p: &mut Prefill4,
+  tokens: &Vec<i32>,
+  start: i32,
+  n: i32
+) -> void {
+  let c = &w.config;
+  let eps = c.rms_norm_eps as f32;
+  let hidden = c.hidden_size;
+  let hc = c.hc_count;
+  let lr = c.hc_lowrank;
+  let hc_dim = hc * hidden;
+  let tiles = (n + 15) / 16;
+  let kh = c.linear_k_heads;
+  let vh = c.linear_v_heads;
+  let z_at = (2 * kh + vh) * 128;
+  let b_at = z_at + vh * 128;
+  let a_at = b_at + vh;
+  let qkv_rows = (2 * c.num_q_heads + 2 * c.num_kv_heads) * 256;
+  let idx_qk_rows = (c.indexer_n_heads + c.indexer_kv_heads) * 128;
+  let cr = c.indexer_compress_ratio;
+  let group_budget = c.indexer_budget / cr;
+
+  // Embedding lookup (host mmap or GPU) -> p.x -> broadcast into p.res_hc.
+  if w.embed_on_host {
+    let hidden64 = i64::from(hidden);
+    let embed_h : *mut f32 = p.embed_host;
+    for t in 0..n {
+      let tok = tokens[start + t];
+      let row_ptr : *const bf16 = offset(w.embed_host_ptr, i64::from(tok) * hidden64);
+      let dst_off = i64::from(t) * hidden64;
+      for d in 0..hidden {
+        let d64 = i64::from(d);
+        unsafe { embed_h[dst_off + d64] = row_ptr[d64] as f32; }
+      }
+    }
+    let dst_x : *mut i8 in Memory::HBM = p.x.as_mut_ptr();
+    let src_e : *const i8 = p.embed_host;
+    let _rc = unsafe {
+      cudaMemcpyAsync(dst_x, src_e, (i64::from(n) * hidden64 * 4) as usize, 1, vx_cuda_get_stream())
+    };
+  } else {
+    pf_embed(&mut p.x, &w.embed, &p.tokens, n, hidden);
+  }
+  pf4_hc_init(&mut p.res_hc, &p.x, n, hc, hidden);
+
+  let mut l = 0;
+  let mut pending_combine = false;
+  for ls in s.layers.iter_mut() {
+    let layer = &w.layers[l];
+
+    if w.ple.present && l == c.ple_layer_idx {
+      if pending_combine {
+        pf4_hc_combine(&mut p.res_hc, &p.block_out, &p.hc_inject, n, hc, hidden);
+        pending_combine = false;
+      }
+      pf4_ple_upload_host(w, &mut s.ple_ctx, &s.e4m3_lut, p, tokens, start, n);
+      let mut hc_xn : Tensor<f32, [?, ?], Memory::HBM> = unsafe {
+        tensor_view_2d(p.ws_a.as_mut_ptr(), p.cap, hc_dim)
+      };
+      let mut hc_up : Tensor<f32, [?, ?], Memory::HBM> = unsafe {
+        tensor_view_2d(p.ws_b.as_mut_ptr(), p.cap, hc_dim)
+      };
+      pf4_dense_mm(&mut hc_up, &w.ple.key_proj, &p.ple_emb, &p.rows, &p.zeros, &p.no_bias, n, hc_dim, c.ple_embed_dim, tiles);
+      pf4_dense_mm(&mut p.s_out, &w.ple.value_proj, &p.ple_emb, &p.rows, &p.zeros, &p.no_bias, n, hidden, c.ple_embed_dim, tiles);
+      pf4_ple_gate_and_norm_conv(&mut hc_xn, &mut hc_up, &p.res_hc, &p.s_out, &w.ple.norm_key, &w.ple.norm_query, &w.ple.norm_conv, n, hc, hidden, eps);
+      pf4_ple_dilated_conv_add(&mut p.res_hc, &mut s.ple_conv_state, &hc_xn, &hc_up, &w.ple.conv, n, hc_dim, c.ple_conv_kernel_size, c.ple_ngram_size);
+    }
+
+    pf4_hc_mix(p, &layer.attn_hc, n, tiles, hc, lr, hidden, eps, pending_combine);
+    if layer.full_attention {
+      let mut proj : Tensor<f32, [?, ?], Memory::HBM> = unsafe {
+        tensor_view_2d(p.ws_a.as_mut_ptr(), p.cap, p.proj_cols)
+      };
+      let mut idx_qk : Tensor<f32, [?, ?], Memory::HBM> = unsafe {
+        tensor_view_2d(p.ws_b.as_mut_ptr(), p.cap, idx_qk_rows)
+      };
+      pf4_dense_mm(&mut proj, &layer.qkv, &p.x, &p.rows, &p.zeros, &p.no_bias, n, qkv_rows, hidden, tiles);
+      if s.kv_q4 {
+        let st = unsafe { vx_cuda_get_stream() };
+        unsafe {
+          vx_q4kv_norm_rope_store(
+          p.q.as_mut_ptr(),
+          ls.k_q4_codes.as_mut_ptr(),
+          ls.k_q4_scales.as_mut_ptr(),
+          ls.v_q4_codes.as_mut_ptr(),
+          ls.v_q4_scales.as_mut_ptr(),
+          p.ws_a.as_ptr(),
+          layer.q_norm.as_ptr(),
+          layer.k_norm.as_ptr(),
+          s.cos.as_ptr(),
+          s.sin.as_ptr(),
+          s.pos_gpu.as_ptr(),
+          0,
+          start,
+          n,
+          c.num_q_heads,
+          c.num_kv_heads,
+          c.rotary_dim,
+          s.cos.extent(1),
+          p.proj_cols,
+          eps,
+          st
+          );
+        }
+      } else {
+        pf_gated_norm_rope_and_store(&mut p.q, &mut ls.k, &mut ls.v, &proj, &layer.q_norm, &layer.k_norm, &s.cos, &s.sin, start, n, c.num_q_heads, c.num_kv_heads, c.rotary_dim, eps);
+      }
+      pf4_dense_mm(&mut idx_qk, &layer.idx_qk, &p.x, &p.rows, &p.zeros, &p.no_bias, n, idx_qk_rows, hidden, tiles);
+      pf4_qsa_pool_k(&mut ls.idx_tail, &mut ls.idx_pooled_k, &idx_qk, &layer.idx_k_norm, &s.cos, &s.sin, start, n, c.indexer_n_heads, c.rotary_dim, cr, eps);
+      let max_complete_groups = (start + n) / cr;
+      let gate_at = qkv_rows - c.num_q_heads * 256;
+      if max_complete_groups <= group_budget {
+        if s.kv_q4 {
+          let st = unsafe { vx_cuda_get_stream() };
+          unsafe {
+            vx_q4kv_prefill_attn(
+            p.y.as_mut_ptr(),
+            p.q.as_ptr(),
+            ls.k_q4_codes.as_ptr(),
+            ls.k_q4_scales.as_ptr(),
+            ls.v_q4_codes.as_ptr(),
+            ls.v_q4_scales.as_ptr(),
+            p.ws_a.as_ptr(),
+            start,
+            n,
+            c.num_q_heads,
+            c.num_kv_heads,
+            gate_at,
+            p.y.extent(1),
+            p.proj_cols,
+            0.0625,
+            st
+            );
+          }
+        } else {
+          pf_gated_flash_attention(&mut p.y, &p.q, &ls.k, &ls.v, &proj, start, n, c.num_q_heads, c.num_q_heads / c.num_kv_heads, gate_at, 0.0625);
+        }
+      } else {
+        // Dense prefix up to the first position where complete_groups > group_budget, then batched
+        // Tensor-Core QSA sparse selection + FlashAttention for all remaining positions in the chunk.
+        let dense_limit = (group_budget + 1) * cr - 1;
+        let dense_n = i32::max(0, i32::min(n, dense_limit - start));
+        if dense_n > 0 {
+          if s.kv_q4 {
+            let st = unsafe { vx_cuda_get_stream() };
+            unsafe {
+              vx_q4kv_prefill_attn(
+              p.y.as_mut_ptr(),
+              p.q.as_ptr(),
+              ls.k_q4_codes.as_ptr(),
+              ls.k_q4_scales.as_ptr(),
+              ls.v_q4_codes.as_ptr(),
+              ls.v_q4_scales.as_ptr(),
+              p.ws_a.as_ptr(),
+              start,
+              dense_n,
+              c.num_q_heads,
+              c.num_kv_heads,
+              gate_at,
+              p.y.extent(1),
+              p.proj_cols,
+              0.0625,
+              st
+              );
+            }
+          } else {
+            pf_gated_flash_attention(&mut p.y, &p.q, &ls.k, &ls.v, &proj, start, dense_n, c.num_q_heads, c.num_q_heads / c.num_kv_heads, gate_at, 0.0625);
+          }
+        }
+        pf4_qsa_norm_rope_q(&mut p.idx_q, &idx_qk, &layer.idx_q_norm, &s.cos, &s.sin, start, n, c.indexer_n_heads, c.rotary_dim, eps);
+        let n_sparse = n - dense_n;
+        if n_sparse > 0 && group_budget <= 512 && c.indexer_n_heads <= 16 {
+          let sel_stride = p.sel_tokens.extent(1);
+          let st = unsafe { vx_cuda_get_stream() };
+          unsafe {
+            vx_qsa_batch_select(
+            p.sel_tokens.as_mut_ptr(),
+            p.idx_q.as_ptr(),
+            ls.idx_pooled_k.as_ptr(),
+            start,
+            dense_n,
+            n_sparse,
+            c.indexer_n_heads,
+            cr,
+            group_budget,
+            sel_stride,
+            st
+            );
+          }
+          if s.kv_q4 {
+            unsafe {
+              vx_q4kv_sparse_prefill_attn(
+              p.y.as_mut_ptr(),
+              p.q.as_ptr(),
+              ls.k_q4_codes.as_ptr(),
+              ls.k_q4_scales.as_ptr(),
+              ls.v_q4_codes.as_ptr(),
+              ls.v_q4_scales.as_ptr(),
+              p.ws_a.as_ptr(),
+              p.sel_tokens.as_ptr(),
+              start,
+              dense_n,
+              n_sparse,
+              c.num_q_heads,
+              c.num_kv_heads,
+              cr,
+              group_budget,
+              sel_stride,
+              gate_at,
+              p.y.extent(1),
+              p.proj_cols,
+              0.0625,
+              st
+              );
+            }
+          } else {
+            unsafe {
+              vx_f16kv_sparse_prefill_attn(
+              p.y.as_mut_ptr(),
+              p.q.as_ptr(),
+              ls.k.as_ptr(),
+              ls.v.as_ptr(),
+              p.ws_a.as_ptr(),
+              p.sel_tokens.as_ptr(),
+              start,
+              dense_n,
+              n_sparse,
+              c.num_q_heads,
+              c.num_kv_heads,
+              cr,
+              group_budget,
+              sel_stride,
+              gate_at,
+              p.y.extent(1),
+              p.proj_cols,
+              0.0625,
+              st
+              );
+            }
+          }
+        } else {
+          let q_dim = c.num_q_heads * 256;
+          let mut t = dense_n;
+          while t < n {
+            let pos = start + t;
+            let cg = (pos + 1) / cr;
+            pf4_load_sparse_token_inputs(&mut s.q, &mut s.idx_q, &mut s.proj, &p.q, &p.idx_q, &proj, t, c.num_q_heads, c.indexer_n_heads, gate_at);
+            qsa_score_groups(&mut s.idx_scores, &s.idx_q, &ls.idx_pooled_k, cg, c.indexer_n_heads);
+            set_i32_0(&mut s.idx_lengths, cg);
+            nn_top_k_long(&mut s.idx_top_groups, &s.idx_scores, &s.idx_starts, &s.idx_lengths, 1, group_budget);
+            qsa_expand_indices(&mut s.idx_tokens, &s.idx_top_groups, group_budget, cr, pos);
+            let n_sel = group_budget * cr + (pos + 1 - cg * cr);
+            if s.kv_q4 {
+              let st = unsafe { vx_cuda_get_stream() };
+              unsafe {
+                vx_q4kv_decode_attn(
+                s.y.as_mut_ptr(),
+                s.parts.as_mut_ptr(),
+                s.q.as_ptr(),
+                ls.k_q4_codes.as_ptr(),
+                ls.k_q4_scales.as_ptr(),
+                ls.v_q4_codes.as_ptr(),
+                ls.v_q4_scales.as_ptr(),
+                s.proj.as_ptr(),
+                s.pos_gpu.as_ptr(),
+                s.idx_tokens.as_ptr(),
+                2,
+                n_sel,
+                c.num_q_heads,
+                c.num_kv_heads,
+                0.0625,
+                st
+                );
+              }
+            } else {
+              gated_attention_sparse(&mut s.y, &mut s.parts, &s.q, &ls.k, &ls.v, &s.proj, &s.idx_tokens, n_sel, c.num_q_heads, c.num_kv_heads);
+            }
+            pf4_store_sparse_token_out(&mut p.y, &s.y, t, q_dim);
+            t = t + 1;
+          }
+        }
+      }
+      pf4_dense_mm(&mut p.block_out, &layer.attn_out, &p.y, &p.rows, &p.zeros, &p.no_bias, n, hidden, c.num_q_heads * 256, tiles);
+    } else {
+      let mut proj : Tensor<f32, [?, ?], Memory::HBM> = unsafe {
+        tensor_view_2d(p.ws_a.as_mut_ptr(), p.cap, p.proj_cols)
+      };
+      pf4_dense_mm(&mut proj, &layer.linear_in, &p.x, &p.rows, &p.zeros, &p.no_bias, n, a_at + vh, hidden, tiles);
+      pf_dn_conv(&mut p.dq, &mut p.dk, &mut p.dv, &ls.conv, &proj, &layer.conv, n, kh, vh);
+      pf_dn_conv_state(&mut ls.conv, &proj, n, 2 * kh + vh);
+      pf_dn_gates(&mut p.beta, &mut p.decay, &proj, &layer.neg_a, &layer.dt_bias, b_at, a_at, n, vh);
+      pf_dn_recur(&mut p.o, &mut ls.s, &p.dq, &p.dk, &p.dv, &p.beta, &p.decay, vh / kh, n, vh);
+      pf4_dn_gated_norm_sigmoid(&mut p.y, &p.o, &proj, &layer.linear_norm, z_at, n, vh, eps);
+      pf4_dense_mm(&mut p.block_out, &layer.linear_out, &p.y, &p.rows, &p.zeros, &p.no_bias, n, hidden, vh * 128, tiles);
+    }
+
+    pf4_hc_mix(p, &layer.mlp_hc, n, tiles, hc, lr, hidden, eps, true);
+    pf4_moe(p, pool, layer, c, n, tiles);
+    pending_combine = true;
+    l = l + 1;
+  }
+
+  if pending_combine {
+    pf4_hc_combine(&mut p.res_hc, &p.block_out, &p.hc_inject, n, hc, hidden);
+  }
+  return;
+}
+
+/// Runs tokens `tokens[first .. tokens.len()]` in chunks of up to `p.chunk` tokens, updating all
+/// recurrent/KV/QSA/PLE state in `s` and leaving the final token's hyper-connection state in `s.res_hc`.
+pub fn prefill_qwen4_range(
+  w: &Qwen4Weights,
+  s: &mut Qwen4State,
+  pool: &CpuMoePool,
+  p: &mut Prefill4,
+  tokens: &Vec<i32>,
+  first: i32
+) -> void {
+  let c = &w.config;
+  let count = tokens.len();
+  assert(first >= 0 && first < count && count <= s.max_seq, "prefill_qwen4_range: invalid token range");
+  let chunk = p.chunk;
+  let mut start = first;
+  let mut last = 0;
+  while start < count {
+    let n = i32::min(chunk, count - start);
+    let mut ids = Tensor<i32>([chunk]);
+    let mut rows = Tensor<i32>([p.rows.len()]);
+    for t in 0..p.rows.len() {
+      rows[t] = -1;
+      if t < n {
+        rows[t] = t;
+      }
+    }
+    for t in 0..chunk {
+      if t < n {
+        ids[t] = tokens[start + t];
+      } else {
+        ids[t] = 0;
+      }
+    }
+    p.tokens = transfer(ids, Memory::HBM);
+    p.rows = transfer(rows, Memory::HBM);
+    pf4_chunk(w, s, pool, p, tokens, start, n);
+    last = n;
+    start = start + n;
+  }
+  pf_take_row(&mut s.res_hc, &p.res_hc, last - 1, c.hc_count * c.hidden_size);
+  return;
+}

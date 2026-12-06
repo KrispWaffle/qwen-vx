@@ -4,3 +4,12 @@ __pycache__/
 .venv/
 # The sampler that decode/faults/run.sh builds
 *.dylib
+# Build outputs
+*.o
+/qwen-h100
+/qwen-rtx5070
+/qwen-rtx5070.mtp
+/scripts/convert_ple4
+/build/
+# The log of web/server.py
+web/server.log

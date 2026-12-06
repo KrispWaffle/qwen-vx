@@ -1,0 +1,1577 @@
+//===- cpu_moe.vx - Host-side SIMD MoE evaluator for Qwen4 ------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Evaluates CPU-offloaded routed MoE layers directly from the host-mmap'd weight file using
+// 16-wide SIMD (`<16 x f32>`, lowered to AVX-512 on Zen 4 / Sapphire Rapids+) across a persistent
+// Vx `tasks` worker pool. Supports Q4_0 (`U4`), block-FP8 (`F8E4M3`), and `BF16` experts.
+import core::convert;
+import core::num;
+import core::ptr;
+import core::simd;
+import core::sync::atomic;
+import std::libc;
+import std::sync::wait;
+import std::vec;
+import qwen::weights;
+
+extern {
+  fn vx_cpu_f32_to_bf16_deinterleaved(dst: *mut u16, src: *const f32, cols: i32) -> void;
+  fn vx_cpu_swiglu_to_bf16_deinterleaved(
+    dst_hb: *mut u16,
+    src_gu: *const f32,
+    mb: i32,
+    inter: i32
+  ) -> void;
+  fn vx_cpu_q4_bf16_gemm(
+    out: *mut f32,
+    codes: *const u8,
+    scales: *const f16,
+    xb: *const u16,
+    m: i32,
+    rows: i32,
+    cols: i32
+  ) -> void;
+  fn vx_cpu_deinterleave_f32(xe: *mut f32, xo: *mut f32, src: *const f32, cols: i32) -> void;
+  fn vx_cpu_q4_fp32_eval_expert_slice(
+    w_out: *mut f32,
+    gu_codes: *const u8,
+    gu_scales: *const f16,
+    dn_codes: *const u8,
+    dn_scales: *const f16,
+    xe_all: *const f32,
+    xo_all: *const f32,
+    toks: *const i32,
+    wts: *const f32,
+    m: i32,
+    hidden: i32,
+    inter: i32,
+    i0: i32,
+    islice: i32,
+    s_gu: *mut f32,
+    s_me: *mut f32,
+    s_mo: *mut f32
+  ) -> void;
+  fn vx_cpu_q4_fp32_eval_expert_small(
+    w_out: *mut f32,
+    gu_codes: *const u8,
+    gu_scales: *const f16,
+    dn_codes: *const u8,
+    dn_scales: *const f16,
+    xe_all: *const f32,
+    xo_all: *const f32,
+    toks: *const i32,
+    wts: *const f32,
+    m: i32,
+    hidden: i32,
+    inter: i32,
+    s_gu: *mut f32,
+    s_me: *mut f32,
+    s_mo: *mut f32
+  ) -> void;
+  fn vx_cuda_alloc_pinned(bytes: usize) -> *mut i8;
+  fn vx_cuda_free_pinned(p: *mut i8) -> void;
+}
+
+fn load_f32x16(p: *const f32) -> <16 x f32> {
+  return unsafe {
+    mlir!(inputs : (%p = p : !llvm.ptr), returns : <16 x f32>, dialects : ["llvm"]) {
+      %v = llvm.load %p { alignment = 4 : i64 } : !llvm.ptr -> vector<16xf32>
+      macro.yield %v : vector<16xf32>
+    }
+  };
+}
+
+fn store_f32x16(p: *mut f32, v: <16 x f32>) -> void {
+  let _done : i32 = unsafe {
+    mlir!(inputs : (%p = p : !llvm.ptr, %v = v : vector<16xf32>), returns : i32, dialects : ["arith", "llvm"]) {
+      llvm.store %v, %p { alignment = 4 : i64 } : vector<16xf32>, !llvm.ptr
+      %z = arith.constant 0 : i32
+      macro.yield %z : i32
+    }
+  };
+  return;
+}
+
+/// Fuses one 32-weight Q4_0 group (16 packed nibble bytes + 1 f32 scale) against pre-deinterleaved
+/// even (`xe`) and odd (`xo`) 16-lane input vectors: `acc += scale * ((lo - 8) * xe + (hi - 8) * xo)`.
+fn q4_group_fma(
+  acc: <16 x f32>,
+  codes_ptr: *const u8,
+  xe: <16 x f32>,
+  xo: <16 x f32>,
+  scale: f32
+) -> <16 x f32> {
+  return unsafe {
+    mlir!(
+      inputs : (
+        %acc = acc : vector<16xf32>,
+        %cp = codes_ptr : !llvm.ptr,
+        %xe = xe : vector<16xf32>,
+        %xo = xo : vector<16xf32>,
+        %sc = scale : f32
+      ),
+      returns : <16 x f32>,
+      dialects : ["arith", "llvm", "math", "vector"]
+    ) {
+      %b = llvm.load %cp { alignment = 1 : i64 } : !llvm.ptr -> vector<16xi8>
+      %c15 = arith.constant dense<15> : vector<16xi8>
+      %c4 = arith.constant dense<4> : vector<16xi8>
+      %c8 = arith.constant dense<8> : vector<16xi8>
+      %lo_u = arith.andi %b, %c15 : vector<16xi8>
+      %hi_u = arith.shrui %b, %c4 : vector<16xi8>
+      %lo_s = arith.subi %lo_u, %c8 : vector<16xi8>
+      %hi_s = arith.subi %hi_u, %c8 : vector<16xi8>
+      %lo = arith.sitofp %lo_s : vector<16xi8> to vector<16xf32>
+      %hi = arith.sitofp %hi_s : vector<16xi8> to vector<16xf32>
+      %d0 = arith.mulf %lo, %xe : vector<16xf32>
+      %d1 = math.fma %hi, %xo, %d0 : vector<16xf32>
+      %sv = vector.broadcast %sc : f32 to vector<16xf32>
+      %res = math.fma %sv, %d1, %acc : vector<16xf32>
+      macro.yield %res : vector<16xf32>
+    }
+  };
+}
+
+/// Computes `out[0..rows] = W_q4 * x` where `xe_buf` / `xo_buf` hold the deinterleaved even / odd
+/// lanes of `x` (each of length `cols / 2`, `cols % 32 == 0`). Unrolls 4 rows per inner pass to
+/// reuse `xe`/`xo` registers across rows.
+fn q4_matvec_host(
+  out: *mut f32,
+  codes: *const u8,
+  scales: *const f16,
+  xe_buf: *const f32,
+  xo_buf: *const f32,
+  rows: i32,
+  cols: i32
+) -> void {
+  let row_bytes = i64::from(cols / 2);
+  let groups = cols / 32;
+  let groups64 = i64::from(groups);
+  let mut r = 0;
+  while r + 4 <= rows {
+    let mut a0 : <16 x f32> = splat(0.0f32);
+    let mut a1 : <16 x f32> = splat(0.0f32);
+    let mut a2 : <16 x f32> = splat(0.0f32);
+    let mut a3 : <16 x f32> = splat(0.0f32);
+    let r64 = i64::from(r);
+    let c0 : *const u8 = offset(codes, r64 * row_bytes);
+    let c1 : *const u8 = offset(codes, (r64 + 1) * row_bytes);
+    let c2 : *const u8 = offset(codes, (r64 + 2) * row_bytes);
+    let c3 : *const u8 = offset(codes, (r64 + 3) * row_bytes);
+    let s0 : *const f16 = offset(scales, r64 * groups64);
+    let s1 : *const f16 = offset(scales, (r64 + 1) * groups64);
+    let s2 : *const f16 = offset(scales, (r64 + 2) * groups64);
+    let s3 : *const f16 = offset(scales, (r64 + 3) * groups64);
+    let mut g = 0;
+    while g < groups {
+      let g64 = i64::from(g);
+      let xe = load_f32x16(offset(xe_buf, g64 * 16));
+      let xo = load_f32x16(offset(xo_buf, g64 * 16));
+      let boff = g64 * 16;
+      a0 = q4_group_fma(a0, offset(c0, boff), xe, xo, unsafe { s0[g64] } as f32);
+      a1 = q4_group_fma(a1, offset(c1, boff), xe, xo, unsafe { s1[g64] } as f32);
+      a2 = q4_group_fma(a2, offset(c2, boff), xe, xo, unsafe { s2[g64] } as f32);
+      a3 = q4_group_fma(a3, offset(c3, boff), xe, xo, unsafe { s3[g64] } as f32);
+      g = g + 1;
+    }
+    unsafe {
+      out[r64] = a0.sum();
+      out[r64 + 1] = a1.sum();
+      out[r64 + 2] = a2.sum();
+      out[r64 + 3] = a3.sum();
+    }
+    r = r + 4;
+  }
+  while r < rows {
+    let mut a0 : <16 x f32> = splat(0.0f32);
+    let r64 = i64::from(r);
+    let c0 : *const u8 = offset(codes, r64 * row_bytes);
+    let s0 : *const f16 = offset(scales, r64 * groups64);
+    let mut g = 0;
+    while g < groups {
+      let g64 = i64::from(g);
+      let xe = load_f32x16(offset(xe_buf, g64 * 16));
+      let xo = load_f32x16(offset(xo_buf, g64 * 16));
+      a0 = q4_group_fma(a0, offset(c0, g64 * 16), xe, xo, unsafe { s0[g64] } as f32);
+      g = g + 1;
+    }
+    unsafe { out[r64] = a0.sum(); }
+    r = r + 1;
+  }
+  return;
+}
+
+/// Computes one routed expert (`gate_up` + SwiGLU + `down`) in `Q4_0`, `F8E4M3`, or `BF16`,
+/// writing the unweighted `[hidden]` result into `out_e`.
+fn eval_one_expert(
+  gu: &HostExpertMatrix,
+  dn: &HostExpertMatrix,
+  x: *const f32,
+  xe: *const f32,
+  xo: *const f32,
+  lut: *const f32,
+  scratch_gu: *mut f32,
+  scratch_me: *mut f32,
+  scratch_mo: *mut f32,
+  out_e: *mut f32,
+  id: i32,
+  inter: i32,
+  hidden: i32
+) -> void {
+  let id64 = i64::from(id);
+  let inter64 = i64::from(inter);
+  let hidden64 = i64::from(hidden);
+  if gu.dtype == U4 {
+    let gu_rb = i64::from(hidden / 2);
+    let gu_gr = i64::from(hidden / 32);
+    let gu_c : *const u8 = offset(gu.codes_ptr, id64 * 2 * inter64 * gu_rb);
+    let gu_s : *const f16 = offset(gu.group_scales_ptr, id64 * 2 * inter64 * gu_gr);
+    q4_matvec_host(scratch_gu, gu_c, gu_s, xe, xo, 2 * inter, hidden);
+    let half_inter = inter / 2;
+    for i in 0..half_inter {
+      let i64v = i64::from(i);
+      let g0 = unsafe { scratch_gu[2 * i64v] };
+      let u0 = unsafe { scratch_gu[inter64 + 2 * i64v] };
+      let g1 = unsafe { scratch_gu[2 * i64v + 1] };
+      let u1 = unsafe { scratch_gu[inter64 + 2 * i64v + 1] };
+      unsafe {
+        scratch_me[i64v] = (g0 / (1.0 + (0.0 - g0).exp())) * u0;
+        scratch_mo[i64v] = (g1 / (1.0 + (0.0 - g1).exp())) * u1;
+      }
+    }
+    let dn_rb = i64::from(inter / 2);
+    let dn_gr = i64::from(inter / 32);
+    let dn_c : *const u8 = offset(dn.codes_ptr, id64 * hidden64 * dn_rb);
+    let dn_s : *const f16 = offset(dn.group_scales_ptr, id64 * hidden64 * dn_gr);
+    q4_matvec_host(out_e, dn_c, dn_s, scratch_me as *const f32, scratch_mo as *const f32, hidden, inter);
+    return;
+  }
+
+  if gu.dtype == F8E4M3 {
+    let gu_scales_p = gu.scales_ptr;
+    let gu_srows = i64::from((inter + 127) / 128);
+    let gu_tiles = i64::from((hidden + 127) / 128);
+    let base_row = id64 * 2 * inter64;
+    for r in 0..inter {
+      let r64 = i64::from(r);
+      let gate_row : *const u8 = offset(gu.codes_ptr, (base_row + r64) * hidden64);
+      let up_row : *const u8 = offset(gu.codes_ptr, (base_row + inter64 + r64) * hidden64);
+      let gate_sbase = (id64 * 2 * gu_srows + r64 / 128) * gu_tiles;
+      let up_sbase = ((id64 * 2 + 1) * gu_srows + r64 / 128) * gu_tiles;
+      let mut g_acc : f32 = 0.0;
+      let mut u_acc : f32 = 0.0;
+      let mut c = 0;
+      while c < hidden {
+        let tile = i64::from(c / 128);
+        let gs = unsafe { gu_scales_p[gate_sbase + tile] };
+        let us = unsafe { gu_scales_p[up_sbase + tile] };
+        let mut g_blk : f32 = 0.0;
+        let mut u_blk : f32 = 0.0;
+        let end = i32::min(c + 128, hidden);
+        for j in c..end {
+          let j64 = i64::from(j);
+          let xv = unsafe { x[j64] };
+          let gc = i64::from(unsafe { gate_row[j64] });
+          let uc = i64::from(unsafe { up_row[j64] });
+          g_blk = g_blk + unsafe { lut[gc] } * xv;
+          u_blk = u_blk + unsafe { lut[uc] } * xv;
+        }
+        g_acc = g_acc + g_blk * gs;
+        u_acc = u_acc + u_blk * us;
+        c = c + 128;
+      }
+      unsafe {
+        scratch_gu[r64] = (g_acc / (1.0 + (0.0 - g_acc).exp())) * u_acc;
+      }
+    }
+    let dn_scales_p = dn.scales_ptr;
+    let dn_srows = i64::from((hidden + 127) / 128);
+    let dn_tiles = i64::from((inter + 127) / 128);
+    let dn_base = id64 * hidden64;
+    for r in 0..hidden {
+      let r64 = i64::from(r);
+      let row_ptr : *const u8 = offset(dn.codes_ptr, (dn_base + r64) * inter64);
+      let sbase = (id64 * dn_srows + r64 / 128) * dn_tiles;
+      let mut acc : f32 = 0.0;
+      let mut c = 0;
+      while c < inter {
+        let tile = i64::from(c / 128);
+        let sc = unsafe { dn_scales_p[sbase + tile] };
+        let mut blk : f32 = 0.0;
+        let end = i32::min(c + 128, inter);
+        for j in c..end {
+          let j64 = i64::from(j);
+          let code = i64::from(unsafe { row_ptr[j64] });
+          blk = blk + unsafe { lut[code] } * unsafe { scratch_gu[j64] };
+        }
+        acc = acc + blk * sc;
+        c = c + 128;
+      }
+      unsafe { out_e[r64] = acc; }
+    }
+    return;
+  }
+
+  // BF16 path.
+  let base_row = id64 * 2 * inter64;
+  for r in 0..inter {
+    let r64 = i64::from(r);
+    let gate_row : *const bf16 = offset(gu.bf16_ptr, (base_row + r64) * hidden64);
+    let up_row : *const bf16 = offset(gu.bf16_ptr, (base_row + inter64 + r64) * hidden64);
+    let mut g_acc : f32 = 0.0;
+    let mut u_acc : f32 = 0.0;
+    for j in 0..hidden {
+      let j64 = i64::from(j);
+      let xv = unsafe { x[j64] };
+      g_acc = g_acc + (unsafe { gate_row[j64] } as f32) * xv;
+      u_acc = u_acc + (unsafe { up_row[j64] } as f32) * xv;
+    }
+    unsafe {
+      scratch_gu[r64] = (g_acc / (1.0 + (0.0 - g_acc).exp())) * u_acc;
+    }
+  }
+  let dn_base = id64 * hidden64;
+  for r in 0..hidden {
+    let r64 = i64::from(r);
+    let row_ptr : *const bf16 = offset(dn.bf16_ptr, (dn_base + r64) * inter64);
+    let mut acc : f32 = 0.0;
+    for j in 0..inter {
+      let j64 = i64::from(j);
+      acc = acc + (unsafe { row_ptr[j64] } as f32) * unsafe {
+        scratch_gu[j64]
+      };
+    }
+    unsafe { out_e[r64] = acc; }
+  }
+  return;
+}
+
+/// Host scratch buffers for batched CPU-MoE prefill (allocated per `Prefill4` and reused across layers).
+struct CpuMoePrefillScratch {
+  max_n : i32,
+  num_workers : i32,
+  hidden : i32,
+  inter : i32,
+  num_experts : i32,
+  k : i32,
+  x_host : *mut f32,
+  ids_host : *mut i32,
+  wts_host : *mut f32,
+  out_host : *mut f32,
+  xb_all : *mut u16,
+  xe_all : *mut f32,
+  xo_all : *mut f32,
+  exp_counts : *mut i32,
+  exp_offs : *mut i32,
+  exp_toks : *mut i32,
+  exp_wts : *mut f32,
+  active_exps : *mut i32,
+  out_per_worker : *mut f32,
+  worker_buf : *mut i8,
+  worker_stride : i64,
+}
+
+const PF_MB : i32 = 64;
+
+fn pf_worker_stride_bytes(hidden: i32, inter: i32) -> i64 {
+  let h = i64::from(hidden);
+  let it = i64::from(inter);
+  let mb = i64::from(PF_MB);
+  // s_xb (mb*h*2) + s_gu (mb*2*it*4) + s_hb (mb*it*2) + s_h (it*4) + s_out (mb*h*4) +
+  // s_xe (h*2) + s_xo (h*2) + s_me (it*2) + s_mo (it*2) + padding.
+  let raw = mb * h * 2 + mb * 2 * it * 4 + mb * it * 2 + it * 4 + mb * h * 4 + h * 4 + it * 4 + 4096;
+  return ((raw + 63) / 64) * 64;
+}
+
+pub fn new_cpu_moe_prefill_scratch(
+  num_workers: i32,
+  max_n: i32,
+  k: i32,
+  num_experts: i32,
+  hidden: i32,
+  inter: i32
+) -> CpuMoePrefillScratch {
+  let n64 = i64::from(max_n);
+  let k64 = i64::from(k);
+  let e64 = i64::from(num_experts);
+  let h64 = i64::from(hidden);
+  let w64 = i64::from(num_workers);
+  let stride = pf_worker_stride_bytes(hidden, inter);
+  let small_f32_bytes : usize = if max_n <= 16 {
+    (n64 * (h64 / 2) * 4 + 64) as usize
+  } else {
+    64usize
+  };
+  return CpuMoePrefillScratch {
+    max_n: max_n,
+    num_workers: num_workers,
+    hidden: hidden,
+    inter: inter,
+    num_experts: num_experts,
+    k: k,
+    x_host: unsafe { vx_cuda_alloc_pinned((n64 * h64 * 4) as usize) },
+    ids_host: unsafe { vx_cuda_alloc_pinned((n64 * k64 * 4) as usize) },
+    wts_host: unsafe { vx_cuda_alloc_pinned((n64 * k64 * 4) as usize) },
+    out_host: unsafe { vx_cuda_alloc_pinned((n64 * h64 * 4) as usize) },
+    xb_all: unsafe { malloc((n64 * h64 * 2) as usize) },
+    xe_all: unsafe { malloc(small_f32_bytes) },
+    xo_all: unsafe { malloc(small_f32_bytes) },
+    exp_counts: unsafe { malloc((e64 * 4) as usize) },
+    exp_offs: unsafe { malloc(((e64 + 1) * 4) as usize) },
+    exp_toks: unsafe { malloc((n64 * k64 * 4) as usize) },
+    exp_wts: unsafe { malloc((n64 * k64 * 4) as usize) },
+    active_exps: unsafe { malloc((e64 * 4) as usize) },
+    out_per_worker: unsafe { malloc((w64 * n64 * h64 * 4) as usize) },
+    worker_buf: unsafe { malloc((w64 * stride) as usize) },
+    worker_stride: stride,
+  };
+}
+
+pub fn free_cpu_moe_prefill_scratch(s: &CpuMoePrefillScratch) -> void {
+  let p0 : *mut i8 = s.x_host;
+  let p1 : *mut i8 = s.ids_host;
+  let p2 : *mut i8 = s.wts_host;
+  let p3 : *mut i8 = s.out_host;
+  let p4 : *mut i8 = s.xb_all;
+  let p5 : *mut i8 = s.exp_counts;
+  let p6 : *mut i8 = s.exp_offs;
+  let p7 : *mut i8 = s.exp_toks;
+  let p8 : *mut i8 = s.exp_wts;
+  let p9 : *mut i8 = s.active_exps;
+  let p10 : *mut i8 = s.out_per_worker;
+  let p11 : *mut i8 = s.worker_buf;
+  let p12 : *mut i8 = s.xe_all;
+  let p13 : *mut i8 = s.xo_all;
+  unsafe {
+    vx_cuda_free_pinned(p0); vx_cuda_free_pinned(p1); vx_cuda_free_pinned(p2); vx_cuda_free_pinned(p3);
+    free(p4); free(p5); free(p6); free(p7); free(p8); free(p9); free(p10); free(p11); free(p12); free(p13);
+  }
+  return;
+}
+
+/// Shared job descriptor published to worker tasks under release/acquire ordering on `gen`.
+struct CpuMoeJob {
+  mode : i32,
+  gu : HostExpertMatrix,
+  dn : HostExpertMatrix,
+  x : *const f32,
+  ids : *const i32,
+  k : i32,
+  inter : i32,
+  hidden : i32,
+  num_experts : i32,
+  pf_n : i32,
+  pf_e_end : i32,
+  pf_xb : *const u16,
+  pf_xe : *const f32,
+  pf_xo : *const f32,
+  pf_active_exps : *const i32,
+  pf_exp_offs : *const i32,
+  pf_exp_toks : *const i32,
+  pf_exp_wts : *const f32,
+  pf_out_per_worker : *mut f32,
+  pf_out_dst : *mut f32,
+  pf_w_first : i32,
+  pf_slices : i32,
+  pf_pinned_base : *const i8,
+  pf_worker_buf : *mut i8,
+  pf_worker_stride : i64,
+}
+
+/// Persistent worker pool and preallocated host scratch buffers for CPU-offloaded MoE layers.
+struct CpuMoePool {
+  num_workers : i32,
+  max_k : i32,
+  hidden : i32,
+  inter : i32,
+  gen : AtomicI64,
+  done : AtomicI64,
+  next_e : AtomicI64,
+  sleeping : AtomicI64,
+  shutdown : AtomicI64,
+  job : *mut CpuMoeJob,
+  x_buf : *mut f32,
+  ids_buf : *mut i32,
+  w_buf : *mut f32,
+  xe_buf : *mut f32,
+  xo_buf : *mut f32,
+  outs : *mut f32,
+  worker_scratch : *mut f32,
+  scratch_stride : i64,
+  lut_ptr : *mut f32,
+  zero_tok : *mut i32,
+}
+
+unsafe impl Sync for CpuMoePool {}
+unsafe impl Send for CpuMoePool {}
+
+/// Allocates a `CpuMoePool` for `num_workers` total threads (worker 0 is the calling thread;
+/// workers `1..num_workers` run inside `tasks` via `cpu_moe_worker_loop`). Pass `num_workers = 1`
+/// for single-threaded inline execution without spawning tasks.
+pub fn new_cpu_moe_pool(
+  num_workers: i32,
+  max_k: i32,
+  hidden: i32,
+  inter: i32,
+  e4m3_lut: &Vec<f32>
+) -> CpuMoePool {
+  assert(num_workers >= 1, "cpu_moe_pool needs at least 1 worker");
+  let w = num_workers;
+  let scratch_stride = i64::from(3 * inter + 32);
+  let job : *mut CpuMoeJob = unsafe { malloc(512usize) };
+  let x_buf : *mut f32 = unsafe {
+    malloc((i64::from(hidden + 16) * 4) as usize)
+  };
+  let ids_buf : *mut i32 = unsafe {
+    malloc((i64::from(max_k + 8) * 4) as usize)
+  };
+  let w_buf : *mut f32 = unsafe {
+    malloc((i64::from(max_k + 8) * 4) as usize)
+  };
+  let xe_buf : *mut f32 = unsafe {
+    malloc((i64::from(hidden / 2 + 16) * 4) as usize)
+  };
+  let xo_buf : *mut f32 = unsafe {
+    malloc((i64::from(hidden / 2 + 16) * 4) as usize)
+  };
+  let outs : *mut f32 = unsafe {
+    malloc((i64::from(max_k) * i64::from(hidden) * 4) as usize)
+  };
+  let worker_scratch : *mut f32 = unsafe {
+    malloc((i64::from(w) * scratch_stride * 4) as usize)
+  };
+  let lut_ptr : *mut f32 = unsafe { malloc(1024usize) };
+  for i in 0..256 {
+    unsafe { lut_ptr[i64::from(i)] = e4m3_lut.get(i); }
+  }
+  let zero_tok : *mut i32 = unsafe { malloc(16usize) };
+  unsafe { zero_tok[0] = 0; }
+  return CpuMoePool {
+    num_workers: w,
+    max_k: max_k,
+    hidden: hidden,
+    inter: inter,
+    gen: AtomicI64::new(0),
+    done: AtomicI64::new(0),
+    next_e: AtomicI64::new(0),
+    sleeping: AtomicI64::new(0),
+    shutdown: AtomicI64::new(0),
+    job: job,
+    x_buf: x_buf,
+    ids_buf: ids_buf,
+    w_buf: w_buf,
+    xe_buf: xe_buf,
+    xo_buf: xo_buf,
+    outs: outs,
+    worker_scratch: worker_scratch,
+    scratch_stride: scratch_stride,
+    lut_ptr: lut_ptr,
+    zero_tok: zero_tok,
+  };
+}
+
+fn run_prefill_worker_slice(pool: &CpuMoePool, wid: i32) -> bool {
+  let job_p : *mut CpuMoeJob = pool.job;
+  let j = unsafe { job_p[0] };
+  let n = j.pf_n;
+  let hidden = j.hidden;
+  let inter = j.inter;
+  let hidden64 = i64::from(hidden);
+  let inter64 = i64::from(inter);
+  let n64 = i64::from(n);
+  let mb64 = i64::from(PF_MB);
+
+  let can_bf16 = j.gu.dtype == U4 && hidden % 32 == 0 && inter % 32 == 0;
+  let use_small_f32 = can_bf16 && n <= 6 && !is_null(j.pf_xe);
+  let sl = if use_small_f32 && j.pf_slices > 1 { j.pf_slices } else { 1 };
+  let total_tasks = j.pf_e_end * sl;
+
+  // Worker 0 steals lazily after GPU streaming: if all tasks are already claimed, skip zeroing w_out.
+  let mut idx_a = -1;
+  if wid == 0 {
+    idx_a = pool.next_e.fetch_add(1, AtomicOrdering::AcqRel) as i32;
+    if idx_a >= total_tasks {
+      return false;
+    }
+  }
+
+  // Zero this worker's private [n, hidden] accumulator slice.
+  let w_out : *mut f32 = offset_mut(j.pf_out_per_worker, i64::from(wid) * n64 * hidden64);
+  let total_f = n64 * hidden64;
+  let mut zi : i64 = 0;
+  let z16 : <16 x f32> = splat(0.0f32);
+  while zi + 16 <= total_f {
+    store_f32x16(offset_mut(w_out, zi), z16);
+    zi = zi + 16;
+  }
+  while zi < total_f {
+    unsafe { w_out[zi] = 0.0; }
+    zi = zi + 1;
+  }
+
+  // Partition this worker's private scratch buffer.
+  let base : *mut i8 = offset_mut(j.pf_worker_buf, i64::from(wid) * j.pf_worker_stride);
+  let mut off : i64 = 0;
+  let s_xb : *mut u16 = offset_mut(base, off);
+  off = ((off + mb64 * hidden64 * 2 + 63) / 64) * 64;
+  let s_gu : *mut f32 = offset_mut(base, off);
+  off = ((off + mb64 * 2 * inter64 * 4 + 63) / 64) * 64;
+  let s_hb : *mut u16 = offset_mut(base, off);
+  off = ((off + mb64 * inter64 * 2 + 63) / 64) * 64;
+  let s_h : *mut f32 = offset_mut(base, off);
+  off = ((off + inter64 * 4 + 63) / 64) * 64;
+  let s_out : *mut f32 = offset_mut(base, off);
+  off = ((off + mb64 * hidden64 * 4 + 63) / 64) * 64;
+  let s_xe : *mut f32 = offset_mut(base, off);
+  off = ((off + (hidden64 / 2 + 16) * 4 + 63) / 64) * 64;
+  let s_xo : *mut f32 = offset_mut(base, off);
+  off = ((off + (hidden64 / 2 + 16) * 4 + 63) / 64) * 64;
+  let s_me : *mut f32 = offset_mut(base, off);
+  off = ((off + (inter64 / 2 + 16) * 4 + 63) / 64) * 64;
+  let s_mo : *mut f32 = offset_mut(base, off);
+
+  let gu_rb = i64::from(hidden / 2);
+  let gu_gr = i64::from(hidden / 32);
+  let dn_rb = i64::from(inter / 2);
+  let dn_gr = i64::from(inter / 32);
+  let gu_cb = 2 * inter64 * gu_rb;
+  let gu_sb = 2 * inter64 * gu_gr * 2;
+  let dn_cb = hidden64 * dn_rb;
+  let dn_sb = hidden64 * dn_gr * 2;
+  let exp_b = gu_cb + gu_sb + dn_cb + dn_sb;
+  let has_pinned = !is_null(j.pf_pinned_base);
+  let islice = inter / sl;
+  let pf_xb : *const u16 = j.pf_xb;
+  let pf_active_exps : *const i32 = j.pf_active_exps;
+  let pf_exp_offs : *const i32 = j.pf_exp_offs;
+  let pf_exp_toks : *const i32 = j.pf_exp_toks;
+  let pf_exp_wts : *const f32 = j.pf_exp_wts;
+  let half_h64 = hidden64 / 2;
+
+  loop {
+    if idx_a < 0 {
+      idx_a = pool.next_e.fetch_add(1, AtomicOrdering::AcqRel) as i32;
+    }
+    if idx_a >= total_tasks {
+      break;
+    }
+    let e_idx = idx_a / sl;
+    let q_idx = idx_a - e_idx * sl;
+    let e = unsafe { pf_active_exps[i64::from(e_idx)] };
+    idx_a = -1;
+    let e64 = i64::from(e);
+    let es = unsafe { pf_exp_offs[e64] };
+    let ee = unsafe { pf_exp_offs[e64 + 1] };
+    let m = ee - es;
+    if m <= 0 {
+      continue;
+    }
+    if use_small_f32 {
+      let mut gu_c : *const u8 = offset(j.gu.codes_ptr, e64 * gu_cb);
+      let mut gu_s : *const f16 = offset(j.gu.group_scales_ptr, e64 * 2 * inter64 * gu_gr);
+      let mut dn_c : *const u8 = offset(j.dn.codes_ptr, e64 * dn_cb);
+      let mut dn_s : *const f16 = offset(j.dn.group_scales_ptr, e64 * hidden64 * dn_gr);
+      if has_pinned {
+        let ep : *const i8 = offset(j.pf_pinned_base, e64 * exp_b);
+        let p_guc : *const u8 = ep;
+        let p_gus : *const f16 = offset(ep, gu_cb);
+        let p_dnc : *const u8 = offset(ep, gu_cb + gu_sb);
+        let p_dns : *const f16 = offset(ep, gu_cb + gu_sb + dn_cb);
+        gu_c = p_guc;
+        gu_s = p_gus;
+        dn_c = p_dnc;
+        dn_s = p_dns;
+      }
+      let es64 = i64::from(es);
+      let me_buf = s_out;
+      let mo_buf : *mut f32 = offset_mut(s_out, 6 * (inter64 / 2));
+      unsafe {
+        vx_cpu_q4_fp32_eval_expert_slice(
+          w_out,
+          gu_c,
+          gu_s,
+          dn_c,
+          dn_s,
+          j.pf_xe,
+          j.pf_xo,
+          offset(pf_exp_toks, es64),
+          offset(pf_exp_wts, es64),
+          m,
+          hidden,
+          inter,
+          q_idx * islice,
+          islice,
+          s_gu,
+          me_buf,
+          mo_buf
+        );
+      }
+    } else if can_bf16 && m >= 2 {
+      let mut gu_c : *const u8 = offset(j.gu.codes_ptr, e64 * gu_cb);
+      let mut gu_s : *const f16 = offset(j.gu.group_scales_ptr, e64 * 2 * inter64 * gu_gr);
+      let mut dn_c : *const u8 = offset(j.dn.codes_ptr, e64 * dn_cb);
+      let mut dn_s : *const f16 = offset(j.dn.group_scales_ptr, e64 * hidden64 * dn_gr);
+      if has_pinned {
+        let ep : *const i8 = offset(j.pf_pinned_base, e64 * exp_b);
+        let p_guc : *const u8 = ep;
+        let p_gus : *const f16 = offset(ep, gu_cb);
+        let p_dnc : *const u8 = offset(ep, gu_cb + gu_sb);
+        let p_dns : *const f16 = offset(ep, gu_cb + gu_sb + dn_cb);
+        gu_c = p_guc;
+        gu_s = p_gus;
+        dn_c = p_dnc;
+        dn_s = p_dns;
+      }
+      let mut tbase = 0;
+      while tbase < m {
+        let mb = i32::min(PF_MB, m - tbase);
+        // Gather pre-deinterleaved BF16 inputs for this expert's micro-batch in 64-byte chunks.
+        for ti in 0..mb {
+          let tok = i64::from(unsafe {
+            pf_exp_toks[i64::from(es + tbase + ti)]
+          });
+          let ti64 = i64::from(ti);
+          let src_i8 : *const i8 = offset(pf_xb, tok * hidden64);
+          let dst_i8 : *mut i8 = offset_mut(s_xb, ti64 * hidden64);
+          let src_f : *const f32 = src_i8;
+          let dst_f : *mut f32 = dst_i8;
+          let mut ci : i64 = 0;
+          while ci + 16 <= half_h64 {
+            store_f32x16(offset_mut(dst_f, ci), load_f32x16(offset(src_f, ci)));
+            ci = ci + 16;
+          }
+        }
+        unsafe {
+          vx_cpu_q4_bf16_gemm(s_gu, gu_c, gu_s, s_xb as *const u16, mb, 2 * inter, hidden);
+        }
+        // Fused AVX-512 SwiGLU + deinterleaved BF16 pack.
+        unsafe {
+          vx_cpu_swiglu_to_bf16_deinterleaved(s_hb, s_gu as *const f32, mb, inter);
+        }
+        unsafe {
+          vx_cpu_q4_bf16_gemm(s_out, dn_c, dn_s, s_hb as *const u16, mb, hidden, inter);
+        }
+        // Weighted accumulate into worker's private output slice.
+        for ti in 0..mb {
+          let idx = i64::from(es + tbase + ti);
+          let tok = i64::from(unsafe { pf_exp_toks[idx] });
+          let wt = unsafe { pf_exp_wts[idx] };
+          let wv : <16 x f32> = splat(wt);
+          let src_o : *const f32 = offset(s_out as *const f32, i64::from(ti) * hidden64);
+          let dst_o : *mut f32 = offset_mut(w_out, tok * hidden64);
+          let mut d = 0;
+          while d + 16 <= hidden {
+            let d64 = i64::from(d);
+            let cur = load_f32x16(offset(dst_o as *const f32, d64));
+            let val = load_f32x16(offset(src_o, d64));
+            store_f32x16(offset_mut(dst_o, d64), wv.mul_add(val, cur));
+            d = d + 16;
+          }
+          while d < hidden {
+            let d64 = i64::from(d);
+            unsafe { dst_o[d64] = dst_o[d64] + wt * src_o[d64]; }
+            d = d + 1;
+          }
+        }
+        tbase = tbase + mb;
+      }
+    } else if can_bf16 && has_pinned {
+      // Exact FP32 single-token prefill fallback reading from pinned_experts (never touches evicted mmap).
+      let ep : *const i8 = offset(j.pf_pinned_base, e64 * exp_b);
+      let gu_c : *const u8 = ep;
+      let gu_s : *const f16 = offset(ep, gu_cb);
+      let dn_c : *const u8 = offset(ep, gu_cb + gu_sb);
+      let dn_s : *const f16 = offset(ep, gu_cb + gu_sb + dn_cb);
+      let ztok : *const i32 = pool.zero_tok as *const i32;
+      for idx_i in 0..m {
+        let idx = i64::from(es + idx_i);
+        let tok = i64::from(unsafe { pf_exp_toks[idx] });
+        let x_tok : *const f32 = offset(j.x, tok * hidden64);
+        unsafe {
+          vx_cpu_deinterleave_f32(s_xe, s_xo, x_tok, hidden);
+          vx_cpu_q4_fp32_eval_expert_small(
+            offset_mut(w_out, tok * hidden64),
+            gu_c,
+            gu_s,
+            dn_c,
+            dn_s,
+            s_xe as *const f32,
+            s_xo as *const f32,
+            ztok,
+            offset(pf_exp_wts, idx),
+            1,
+            hidden,
+            inter,
+            s_gu,
+            s_me,
+            s_mo
+          );
+        }
+      }
+    } else {
+      // Exact FP32 single-token fallback (m == 1, tiny models, or F8E4M3 / BF16 experts).
+      for idx_i in 0..m {
+        let idx = i64::from(es + idx_i);
+        let tok = i64::from(unsafe { pf_exp_toks[idx] });
+        let wt = unsafe { pf_exp_wts[idx] };
+        let x_tok : *const f32 = offset(j.x, tok * hidden64);
+        if j.gu.dtype == U4 {
+          let half = hidden / 2;
+          for i in 0..half {
+            let i64v = i64::from(i);
+            unsafe {
+              s_xe[i64v] = x_tok[2 * i64v];
+              s_xo[i64v] = x_tok[2 * i64v + 1];
+            }
+          }
+        }
+        eval_one_expert(
+        &j.gu,
+        &j.dn,
+        x_tok,
+        s_xe as *const f32,
+        s_xo as *const f32,
+        pool.lut_ptr as *const f32,
+        s_gu,
+        s_me,
+        s_mo,
+        s_out,
+        e,
+        inter,
+        hidden
+        );
+        let dst_o : *mut f32 = offset_mut(w_out, tok * hidden64);
+        let wv : <16 x f32> = splat(wt);
+        let mut d = 0;
+        while d + 16 <= hidden {
+          let d64 = i64::from(d);
+          let cur = load_f32x16(offset(dst_o as *const f32, d64));
+          let val = load_f32x16(offset(s_out as *const f32, d64));
+          store_f32x16(offset_mut(dst_o, d64), wv.mul_add(val, cur));
+          d = d + 16;
+        }
+        while d < hidden {
+          let d64 = i64::from(d);
+          unsafe { dst_o[d64] = dst_o[d64] + wt * s_out[d64]; }
+          d = d + 1;
+        }
+      }
+    }
+  }
+  return true;
+}
+
+fn run_reduce_worker_slice(pool: &CpuMoePool, wid: i32) -> void {
+  let job_p : *mut CpuMoeJob = pool.job;
+  let j = unsafe { job_p[0] };
+  let total = i64::from(j.pf_n) * i64::from(j.hidden);
+  let nw = i64::from(pool.num_workers);
+  let chunks = (total + 15) / 16;
+  let c0 = (i64::from(wid) * chunks) / nw;
+  let c1 = (i64::from(wid + 1) * chunks) / nw;
+  let lo = c0 * 16;
+  let mut hi = c1 * 16;
+  if hi > total {
+    hi = total;
+  }
+  let w_first = j.pf_w_first;
+  let w_end = pool.num_workers;
+  let out_per_w : *const f32 = j.pf_out_per_worker as *const f32;
+  let out_dst : *mut f32 = j.pf_out_dst;
+  let mut i = lo;
+  while i + 16 <= hi {
+    let mut acc = load_f32x16(offset(out_per_w, i64::from(w_first) * total + i));
+    let mut w = w_first + 1;
+    while w < w_end {
+      acc = acc + load_f32x16(offset(out_per_w, i64::from(w) * total + i));
+      w = w + 1;
+    }
+    store_f32x16(offset_mut(out_dst, i), acc);
+    i = i + 16;
+  }
+  while i < hi {
+    let mut acc = unsafe { out_per_w[i64::from(w_first) * total + i] };
+    let mut w = w_first + 1;
+    while w < w_end {
+      acc = acc + unsafe { out_per_w[i64::from(w) * total + i] };
+      w = w + 1;
+    }
+    unsafe { out_dst[i] = acc; }
+    i = i + 1;
+  }
+  return;
+}
+
+fn run_pinned_one_tok_worker_slice(pool: &CpuMoePool, wid: i32) -> void {
+  let job_p : *mut CpuMoeJob = pool.job;
+  let j = unsafe { job_p[0] };
+  let hidden = j.hidden;
+  let inter = j.inter;
+  let hidden64 = i64::from(hidden);
+  let inter64 = i64::from(inter);
+  let sl = j.pf_slices;
+  let islice = inter / sl;
+  let total_tasks = j.k * sl;
+  let w_out : *mut f32 = offset_mut(pool.outs, i64::from(wid) * hidden64);
+  let mut zi : i64 = 0;
+  let z16 : <16 x f32> = splat(0.0f32);
+  while zi + 16 <= hidden64 {
+    store_f32x16(offset_mut(w_out, zi), z16);
+    zi = zi + 16;
+  }
+  while zi < hidden64 {
+    unsafe { w_out[zi] = 0.0; }
+    zi = zi + 1;
+  }
+  let sbase : *mut f32 = offset_mut(pool.worker_scratch, i64::from(wid) * pool.scratch_stride);
+  let s_gu = sbase;
+  let s_me : *mut f32 = offset_mut(sbase, i64::from(2 * inter));
+  let s_mo : *mut f32 = offset_mut(s_me, i64::from(inter / 2 + 8));
+  let gu_cb = 2 * inter64 * i64::from(hidden / 2);
+  let gu_sb = 2 * inter64 * i64::from(hidden / 32) * 2;
+  let dn_cb = hidden64 * i64::from(inter / 2);
+  let dn_sb = hidden64 * i64::from(inter / 32) * 2;
+  let exp_b = gu_cb + gu_sb + dn_cb + dn_sb;
+  let ids_p : *const i32 = j.ids;
+  let w_p : *const f32 = pool.w_buf as *const f32;
+  let ztok : *const i32 = pool.zero_tok as *const i32;
+  loop {
+    let tid = pool.next_e.fetch_add(1, AtomicOrdering::AcqRel) as i32;
+    if tid >= total_tasks {
+      break;
+    }
+    let ei = tid / sl;
+    let q = tid - ei * sl;
+    let id = unsafe { ids_p[i64::from(ei)] };
+    let ep : *const i8 = offset(j.pf_pinned_base, i64::from(id) * exp_b);
+    let gu_c : *const u8 = ep;
+    let gu_s : *const f16 = offset(ep, gu_cb);
+    let dn_c : *const u8 = offset(ep, gu_cb + gu_sb);
+    let dn_s : *const f16 = offset(ep, gu_cb + gu_sb + dn_cb);
+    unsafe {
+      vx_cpu_q4_fp32_eval_expert_slice(
+        w_out,
+        gu_c,
+        gu_s,
+        dn_c,
+        dn_s,
+        pool.xe_buf as *const f32,
+        pool.xo_buf as *const f32,
+        ztok,
+        offset(w_p, i64::from(ei)),
+        1,
+        hidden,
+        inter,
+        q * islice,
+        islice,
+        s_gu,
+        s_me,
+        s_mo
+      );
+    }
+  }
+  return;
+}
+
+fn run_worker_slice(pool: &CpuMoePool, wid: i32) -> void {
+  let job_p : *mut CpuMoeJob = pool.job;
+  let j = unsafe { job_p[0] };
+  if j.mode == 1 {
+    let _did = run_prefill_worker_slice(pool, wid);
+    return;
+  }
+  if j.mode == 2 {
+    run_reduce_worker_slice(pool, wid);
+    return;
+  }
+  if j.mode == 3 {
+    run_pinned_one_tok_worker_slice(pool, wid);
+    return;
+  }
+  let ids_p : *const i32 = j.ids;
+  let sbase : *mut f32 = offset_mut(pool.worker_scratch, i64::from(wid) * pool.scratch_stride);
+  let s_gu = sbase;
+  let s_me : *mut f32 = offset_mut(sbase, i64::from(2 * j.inter));
+  let s_mo : *mut f32 = offset_mut(s_me, i64::from(j.inter / 2 + 8));
+  loop {
+    let e = pool.next_e.fetch_add(1, AtomicOrdering::AcqRel) as i32;
+    if e >= j.k {
+      break;
+    }
+    let id = unsafe { ids_p[i64::from(e)] };
+    assert(id >= 0 && id < j.num_experts, "cpu_moe: expert id out of range");
+    let out_e : *mut f32 = offset_mut(pool.outs, i64::from(e) * i64::from(j.hidden));
+    eval_one_expert(
+    &j.gu,
+    &j.dn,
+    j.x,
+    pool.xe_buf as *const f32,
+    pool.xo_buf as *const f32,
+    pool.lut_ptr as *const f32,
+    s_gu,
+    s_me,
+    s_mo,
+    out_e,
+    id,
+    j.inter,
+    j.hidden
+    );
+  }
+  return;
+}
+
+/// Entry point for each background worker task `wid` (`1..pool.num_workers`). Spins for ~500 us
+/// between consecutive CPU layers so workers stay hot across the GPU attention/DeltaNet step
+/// without futex sleep/wake churn, then sleeps on `wait_while` during GPU-only layers or idle gaps.
+pub fn cpu_moe_worker_loop(pool: &CpuMoePool, wid: i32) -> void {
+  let mut seen : i64 = 0;
+  loop {
+    let mut cur = pool.gen.load(AtomicOrdering::Acquire);
+    if cur == seen {
+      let deadline = clock_ns() + 6000000;
+      let mut spins = 0;
+      while cur == seen {
+        cur = pool.gen.load(AtomicOrdering::Acquire);
+        spins = spins + 1;
+        if (spins & 1023) == 0 && clock_ns() >= deadline {
+          break;
+        }
+      }
+    }
+    if cur == seen {
+      pool.sleeping.fetch_add(1, AtomicOrdering::SeqCst);
+      cur = pool.gen.load(AtomicOrdering::SeqCst);
+      while cur == seen {
+        wait_while(&pool.gen, seen);
+        cur = pool.gen.load(AtomicOrdering::SeqCst);
+      }
+      pool.sleeping.fetch_sub(1, AtomicOrdering::SeqCst);
+    }
+    seen = cur;
+    if pool.shutdown.load(AtomicOrdering::Acquire) != 0 {
+      return;
+    }
+    run_worker_slice(pool, wid);
+    pool.done.fetch_add(1, AtomicOrdering::AcqRel);
+  }
+}
+
+/// Signals all background worker tasks to exit.
+pub fn cpu_moe_shutdown(pool: &CpuMoePool) -> void {
+  pool.shutdown.store(1, AtomicOrdering::Release);
+  pool.gen.fetch_add(1, AtomicOrdering::AcqRel);
+  wake_all(&pool.gen);
+  return;
+}
+
+/// Frees the host scratch buffers owned by `pool`. Call only after all worker tasks have joined.
+pub fn free_cpu_moe_pool(pool: &CpuMoePool) -> void {
+  let p_job : *mut i8 = pool.job;
+  let p_x : *mut i8 = pool.x_buf;
+  let p_ids : *mut i8 = pool.ids_buf;
+  let p_w : *mut i8 = pool.w_buf;
+  let p_xe : *mut i8 = pool.xe_buf;
+  let p_xo : *mut i8 = pool.xo_buf;
+  let p_outs : *mut i8 = pool.outs;
+  let p_ws : *mut i8 = pool.worker_scratch;
+  let p_lut : *mut i8 = pool.lut_ptr;
+  let p_zt : *mut i8 = pool.zero_tok;
+  unsafe {
+    free(p_job);
+    free(p_x);
+    free(p_ids);
+    free(p_w);
+    free(p_xe);
+    free(p_xo);
+    free(p_outs);
+    free(p_ws);
+    free(p_lut);
+    free(p_zt);
+  }
+  return;
+}
+
+/// Pointer variant of `cpu_moe_dispatch` taking a pre-allocated (optionally pinned) host buffer.
+pub fn cpu_moe_dispatch_ptr(
+  pool: &CpuMoePool,
+  layer: &Qwen4Layer,
+  packed: *const f32,
+  out_host: *mut f32,
+  k: i32,
+  inter: i32,
+  hidden: i32,
+  num_experts: i32
+) -> void {
+  if !is_null_mut(layer.pinned_experts) && layer.cpu_gate_up.dtype == U4 && hidden % 32 == 0 && inter % 32 == 0 {
+    cpu_moe_dispatch_pinned_bg(pool, layer, packed, k, k, inter, hidden, num_experts);
+    cpu_moe_dispatch_pinned_finish(pool, out_host, hidden);
+    return;
+  }
+  assert(k <= pool.max_k && hidden <= pool.hidden && inter <= pool.inter, "cpu_moe_dispatch: dimensions exceed pool capacity");
+  let x_buf = pool.x_buf;
+  let ids_buf = pool.ids_buf;
+  let w_buf = pool.w_buf;
+  let xe_buf = pool.xe_buf;
+  let xo_buf = pool.xo_buf;
+  let job_ptr = pool.job;
+  let hidden64_in = i64::from(hidden);
+  let k64_in = i64::from(k);
+  for i in 0..k {
+    let i64v = i64::from(i);
+    unsafe {
+      ids_buf[i64v] = packed[hidden64_in + i64v] as i32;
+      w_buf[i64v] = packed[hidden64_in + k64_in + i64v];
+    }
+  }
+  if layer.cpu_gate_up.dtype == U4 {
+    let half = hidden / 2;
+    for i in 0..half {
+      let i64v = i64::from(i);
+      unsafe {
+        xe_buf[i64v] = packed[2 * i64v];
+        xo_buf[i64v] = packed[2 * i64v + 1];
+      }
+    }
+  } else {
+    for i in 0..hidden {
+      let i64v = i64::from(i);
+      unsafe { x_buf[i64v] = packed[i64v]; }
+    }
+  }
+  unsafe {
+    let null_u16 : *const u16 = 0 as *const u16;
+    let null_f32 : *const f32 = 0 as *const f32;
+    let null_i32 : *const i32 = 0 as *const i32;
+    let null_mf32 : *mut f32 = 0 as *mut f32;
+    let null_mi8 : *mut i8 = 0 as *mut i8;
+    job_ptr[0] = CpuMoeJob {
+      mode: 0,
+      gu: layer.cpu_gate_up,
+      dn: layer.cpu_down,
+      x: x_buf as *const f32,
+      ids: ids_buf as *const i32,
+      k: k,
+      inter: inter,
+      hidden: hidden,
+      num_experts: num_experts,
+      pf_n: 0,
+      pf_e_end: 0,
+      pf_xb: null_u16,
+      pf_xe: null_f32,
+      pf_xo: null_f32,
+      pf_active_exps: null_i32,
+      pf_exp_offs: null_i32,
+      pf_exp_toks: null_i32,
+      pf_exp_wts: null_f32,
+      pf_out_per_worker: null_mf32,
+      pf_out_dst: null_mf32,
+      pf_w_first: 0,
+      pf_slices: 1,
+      pf_pinned_base: null_mi8 as *const i8,
+      pf_worker_buf: null_mi8,
+      pf_worker_stride: 0,
+    };
+  }
+  pool.next_e.store(0, AtomicOrdering::Relaxed);
+  if pool.num_workers > 1 {
+    let bg = i64::from(pool.num_workers - 1);
+    pool.done.store(0, AtomicOrdering::Relaxed);
+    pool.gen.fetch_add(1, AtomicOrdering::SeqCst);
+    if pool.sleeping.load(AtomicOrdering::SeqCst) > 0 {
+      wake_all(&pool.gen);
+    }
+    run_worker_slice(pool, 0);
+    while pool.done.load(AtomicOrdering::Acquire) < bg {}
+  } else {
+    run_worker_slice(pool, 0);
+  }
+
+  // Weighted accumulation of the `k` expert outputs into `out_host[0..hidden]`.
+  let hidden64 = i64::from(hidden);
+  let outs_p : *const f32 = pool.outs as *const f32;
+  let mut d = 0;
+  while d + 16 <= hidden {
+    let d64 = i64::from(d);
+    let mut acc : <16 x f32> = splat(0.0f32);
+    for e in 0..k {
+      let wv : <16 x f32> = splat(unsafe { w_buf[i64::from(e)] });
+      let ep : *const f32 = offset(outs_p, i64::from(e) * hidden64 + d64);
+      acc = wv.mul_add(load_f32x16(ep), acc);
+    }
+    store_f32x16(offset_mut(out_host, d64), acc);
+    d = d + 16;
+  }
+  while d < hidden {
+    let d64 = i64::from(d);
+    let mut acc : f32 = 0.0;
+    for e in 0..k {
+      let wv = unsafe { w_buf[i64::from(e)] };
+      acc = acc + wv * unsafe { outs_p[i64::from(e) * hidden64 + d64] };
+    }
+    unsafe { out_host[d64] = acc; }
+    d = d + 1;
+  }
+  return;
+}
+
+/// Launches background CPU workers for the first `cpu_k` experts of a single-token Q4_0 layer using
+/// quarter-expert slicing on `layer.pinned_experts`. Pair with GPU DirectDMA streaming of experts
+/// `cpu_k..k` followed by `cpu_moe_dispatch_pinned_finish`.
+pub fn cpu_moe_dispatch_pinned_bg(
+  pool: &CpuMoePool,
+  layer: &Qwen4Layer,
+  packed: *const f32,
+  cpu_k: i32,
+  k_total: i32,
+  inter: i32,
+  hidden: i32,
+  num_experts: i32
+) -> void {
+  let ids_buf = pool.ids_buf;
+  let w_buf = pool.w_buf;
+  let xe_buf = pool.xe_buf;
+  let xo_buf = pool.xo_buf;
+  let job_ptr = pool.job;
+  let hidden64 = i64::from(hidden);
+  let k64 = i64::from(k_total);
+  for i in 0..cpu_k {
+    let i64v = i64::from(i);
+    unsafe {
+      ids_buf[i64v] = packed[hidden64 + i64v] as i32;
+      w_buf[i64v] = packed[hidden64 + k64 + i64v];
+    }
+  }
+  unsafe {
+    vx_cpu_deinterleave_f32(xe_buf, xo_buf, packed, hidden);
+  }
+  let sl = if inter % 128 == 0 { 4 } else { 1 };
+  unsafe {
+    let null_u16 : *const u16 = 0 as *const u16;
+    let null_f32 : *const f32 = 0 as *const f32;
+    let null_i32 : *const i32 = 0 as *const i32;
+    let null_mf32 : *mut f32 = 0 as *mut f32;
+    let null_mi8 : *mut i8 = 0 as *mut i8;
+    job_ptr[0] = CpuMoeJob {
+      mode: 3,
+      gu: layer.cpu_gate_up,
+      dn: layer.cpu_down,
+      x: pool.x_buf as *const f32,
+      ids: ids_buf as *const i32,
+      k: cpu_k,
+      inter: inter,
+      hidden: hidden,
+      num_experts: num_experts,
+      pf_n: 1,
+      pf_e_end: cpu_k,
+      pf_xb: null_u16,
+      pf_xe: null_f32,
+      pf_xo: null_f32,
+      pf_active_exps: null_i32,
+      pf_exp_offs: null_i32,
+      pf_exp_toks: null_i32,
+      pf_exp_wts: null_f32,
+      pf_out_per_worker: null_mf32,
+      pf_out_dst: null_mf32,
+      pf_w_first: 0,
+      pf_slices: sl,
+      pf_pinned_base: layer.pinned_experts as *const i8,
+      pf_worker_buf: null_mi8,
+      pf_worker_stride: 0,
+    };
+  }
+  pool.next_e.store(0, AtomicOrdering::Relaxed);
+  if pool.num_workers > 1 {
+    pool.done.store(0, AtomicOrdering::Relaxed);
+    pool.gen.fetch_add(1, AtomicOrdering::SeqCst);
+    if pool.sleeping.load(AtomicOrdering::SeqCst) > 0 {
+      wake_all(&pool.gen);
+    }
+  }
+  return;
+}
+
+/// Finishes `cpu_moe_dispatch_pinned_bg`: worker 0 helps compute remaining slices, waits for
+/// background workers, and reduces all per-worker slices into `out_host[0..hidden]`.
+pub fn cpu_moe_dispatch_pinned_finish(
+  pool: &CpuMoePool,
+  out_host: *mut f32,
+  hidden: i32
+) -> void {
+  run_pinned_one_tok_worker_slice(pool, 0);
+  if pool.num_workers > 1 {
+    let bg = i64::from(pool.num_workers - 1);
+    while pool.done.load(AtomicOrdering::Acquire) < bg {}
+  }
+  let nw = pool.num_workers;
+  let hidden64 = i64::from(hidden);
+  let outs_p : *const f32 = pool.outs as *const f32;
+  let mut d = 0;
+  while d + 16 <= hidden {
+    let d64 = i64::from(d);
+    let mut acc = load_f32x16(offset(outs_p, d64));
+    let mut w = 1;
+    while w < nw {
+      acc = acc + load_f32x16(offset(outs_p, i64::from(w) * hidden64 + d64));
+      w = w + 1;
+    }
+    store_f32x16(offset_mut(out_host, d64), acc);
+    d = d + 16;
+  }
+  while d < hidden {
+    let d64 = i64::from(d);
+    let mut acc = unsafe { outs_p[d64] };
+    let mut w = 1;
+    while w < nw {
+      acc = acc + unsafe { outs_p[i64::from(w) * hidden64 + d64] };
+      w = w + 1;
+    }
+    unsafe { out_host[d64] = acc; }
+    d = d + 1;
+  }
+  return;
+}
+
+/// Groups `n * k` routed choices from `s.ids_host`/`s.wts_host` by expert (`exp_offs`, `exp_toks`,
+/// `exp_wts`), sorts active (non-zero) experts ascending by token count into `s.active_exps`,
+/// optionally pre-converts `s.x_host[0..n, 0..hidden]` to deinterleaved BF16, and returns `active_n`.
+pub fn cpu_moe_prefill_prepare(
+  s: &CpuMoePrefillScratch,
+  n: i32,
+  k: i32,
+  num_experts: i32,
+  hidden: i32,
+  do_bf16: bool
+) -> i32 {
+  let exp_counts = s.exp_counts;
+  let exp_offs = s.exp_offs;
+  let exp_toks = s.exp_toks;
+  let exp_wts = s.exp_wts;
+  let active_exps = s.active_exps;
+  let ids_host = s.ids_host;
+  let wts_host = s.wts_host;
+  for e in 0..num_experts {
+    unsafe { exp_counts[i64::from(e)] = 0; }
+  }
+  let k64 = i64::from(k);
+  for t in 0..n {
+    let t64 = i64::from(t);
+    for j in 0..k {
+      let id = unsafe { ids_host[t64 * k64 + i64::from(j)] };
+      assert(id >= 0 && id < num_experts, "cpu_moe_prefill_prepare: expert id out of range");
+      let id64 = i64::from(id);
+      unsafe { exp_counts[id64] = exp_counts[id64] + 1; }
+    }
+  }
+  let mut acc = 0;
+  let mut active_n = 0;
+  for e in 0..num_experts {
+    let e64 = i64::from(e);
+    let cnt = unsafe { exp_counts[e64] };
+    unsafe {
+      exp_offs[e64] = acc;
+      acc = acc + cnt;
+      exp_counts[e64] = exp_offs[e64];
+    }
+    if cnt > 0 {
+      unsafe { active_exps[i64::from(active_n)] = e; }
+      active_n = active_n + 1;
+    }
+  }
+  unsafe { exp_offs[i64::from(num_experts)] = acc; }
+  // Insertion-sort active experts ascending by token count so CPU takes lightweight experts and GPU
+  // tensor-core streaming takes heavyweight experts.
+  let mut si = 1;
+  while si < active_n {
+    let key_e = unsafe { active_exps[i64::from(si)] };
+    let key_m = unsafe {
+      exp_offs[i64::from(key_e + 1)] - exp_offs[i64::from(key_e)]
+    };
+    let mut sj = si - 1;
+    while sj >= 0 {
+      let cur_e = unsafe { active_exps[i64::from(sj)] };
+      let cur_m = unsafe {
+        exp_offs[i64::from(cur_e + 1)] - exp_offs[i64::from(cur_e)]
+      };
+      if cur_m <= key_m {
+        break;
+      }
+      unsafe { active_exps[i64::from(sj + 1)] = cur_e; }
+      sj = sj - 1;
+    }
+    unsafe { active_exps[i64::from(sj + 1)] = key_e; }
+    si = si + 1;
+  }
+  for t in 0..n {
+    let t64 = i64::from(t);
+    for j in 0..k {
+      let idx = t64 * k64 + i64::from(j);
+      let id64 = i64::from(unsafe { ids_host[idx] });
+      let pos = i64::from(unsafe { exp_counts[id64] });
+      unsafe {
+        exp_counts[id64] = (pos as i32) + 1;
+        exp_toks[pos] = t;
+        exp_wts[pos] = wts_host[idx];
+      }
+    }
+  }
+  if do_bf16 {
+    let hidden64 = i64::from(hidden);
+    if n <= 6 && s.max_n <= 16 {
+      let half_h64 = hidden64 / 2;
+      for t in 0..n {
+        let t64 = i64::from(t);
+        unsafe {
+          vx_cpu_deinterleave_f32(
+            offset_mut(s.xe_all, t64 * half_h64),
+            offset_mut(s.xo_all, t64 * half_h64),
+            offset(s.x_host as *const f32, t64 * hidden64),
+            hidden
+          );
+        }
+      }
+    } else {
+      for t in 0..n {
+        let t64 = i64::from(t);
+        unsafe {
+          vx_cpu_f32_to_bf16_deinterleaved(
+            offset_mut(s.xb_all, t64 * hidden64),
+            offset(s.x_host as *const f32, t64 * hidden64),
+            hidden
+          );
+        }
+      }
+    }
+  }
+  return active_n;
+}
+
+/// Publishes a batched CPU-MoE prefill job over `active_exps[e_start..e_end)` and wakes background
+/// workers `1..pool.num_workers-1` without blocking the calling thread.
+pub fn cpu_moe_prefill_launch_bg(
+  pool: &CpuMoePool,
+  s: &CpuMoePrefillScratch,
+  layer: &Qwen4Layer,
+  n: i32,
+  e_start: i32,
+  e_end: i32,
+  k: i32,
+  inter: i32,
+  hidden: i32,
+  num_experts: i32
+) -> void {
+  let job_ptr = pool.job;
+  let null_i32 : *const i32 = unsafe { 0 as *const i32 };
+  let null_f32 : *const f32 = unsafe { 0 as *const f32 };
+  let use_small_f32 = n <= 6 && s.max_n <= 16;
+  let sl = if use_small_f32 && inter % 128 == 0 { 4 } else { 1 };
+  unsafe {
+    job_ptr[0] = CpuMoeJob {
+      mode: 1,
+      gu: layer.cpu_gate_up,
+      dn: layer.cpu_down,
+      x: s.x_host as *const f32,
+      ids: null_i32,
+      k: k,
+      inter: inter,
+      hidden: hidden,
+      num_experts: num_experts,
+      pf_n: n,
+      pf_e_end: e_end,
+      pf_xb: s.xb_all as *const u16,
+      pf_xe: if use_small_f32 { s.xe_all as *const f32 } else { null_f32 },
+      pf_xo: if use_small_f32 { s.xo_all as *const f32 } else { null_f32 },
+      pf_active_exps: s.active_exps as *const i32,
+      pf_exp_offs: s.exp_offs as *const i32,
+      pf_exp_toks: s.exp_toks as *const i32,
+      pf_exp_wts: s.exp_wts as *const f32,
+      pf_out_per_worker: s.out_per_worker,
+      pf_out_dst: s.out_host,
+      pf_w_first: 0,
+      pf_slices: sl,
+      pf_pinned_base: layer.pinned_experts as *const i8,
+      pf_worker_buf: s.worker_buf,
+      pf_worker_stride: s.worker_stride,
+    };
+  }
+  pool.next_e.store(i64::from(e_start * sl), AtomicOrdering::Relaxed);
+  if pool.num_workers > 1 {
+    pool.done.store(0, AtomicOrdering::Relaxed);
+    pool.gen.fetch_add(1, AtomicOrdering::SeqCst);
+    if pool.sleeping.load(AtomicOrdering::SeqCst) > 0 {
+      wake_all(&pool.gen);
+    }
+  }
+  return;
+}
+
+/// Finishes a batched CPU-MoE prefill job: optionally steals remaining work on worker 0 (`run_main`),
+/// waits for background workers, and reduces active worker output slices in parallel into `s.out_host`.
+pub fn cpu_moe_prefill_finish(
+  pool: &CpuMoePool,
+  s: &CpuMoePrefillScratch,
+  n: i32,
+  hidden: i32,
+  run_main: bool
+) -> void {
+  let main_ran = if run_main { run_prefill_worker_slice(pool, 0) } else { false };
+  if pool.num_workers > 1 {
+    let bg = i64::from(pool.num_workers - 1);
+    while pool.done.load(AtomicOrdering::Acquire) < bg {}
+  }
+  let total = i64::from(n) * i64::from(hidden);
+  let w_first = if main_ran { 0 } else { 1 };
+  let w_end = pool.num_workers;
+  let out_dst = s.out_host;
+  if w_first >= w_end {
+    let mut i : i64 = 0;
+    while i < total {
+      unsafe { out_dst[i] = 0.0; }
+      i = i + 1;
+    }
+    return;
+  }
+  if pool.num_workers > 1 && total >= 32768 {
+    let job_ptr = pool.job;
+    let mut j = unsafe { job_ptr[0] };
+    j.mode = 2;
+    j.pf_w_first = w_first;
+    j.pf_out_dst = out_dst;
+    unsafe { job_ptr[0] = j; }
+    let bg = i64::from(pool.num_workers - 1);
+    pool.done.store(0, AtomicOrdering::Relaxed);
+    pool.gen.fetch_add(1, AtomicOrdering::SeqCst);
+    if pool.sleeping.load(AtomicOrdering::SeqCst) > 0 {
+      wake_all(&pool.gen);
+    }
+    run_reduce_worker_slice(pool, 0);
+    while pool.done.load(AtomicOrdering::Acquire) < bg {}
+    return;
+  }
+  let out_per_w : *const f32 = s.out_per_worker as *const f32;
+  let mut i : i64 = 0;
+  while i + 16 <= total {
+    let mut acc = load_f32x16(offset(out_per_w, i64::from(w_first) * total + i));
+    let mut w = w_first + 1;
+    while w < w_end {
+      acc = acc + load_f32x16(offset(out_per_w, i64::from(w) * total + i));
+      w = w + 1;
+    }
+    store_f32x16(offset_mut(out_dst, i), acc);
+    i = i + 16;
+  }
+  while i < total {
+    let mut acc = unsafe { out_per_w[i64::from(w_first) * total + i] };
+    let mut w = w_first + 1;
+    while w < w_end {
+      acc = acc + unsafe { out_per_w[i64::from(w) * total + i] };
+      w = w + 1;
+    }
+    unsafe { out_dst[i] = acc; }
+    i = i + 1;
+  }
+  return;
+}

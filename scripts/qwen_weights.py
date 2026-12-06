@@ -159,14 +159,15 @@ V1_DEFAULTS = dict.fromkeys(CONFIG_INTS[CONFIG_INT_SLOTS[1] :], 0)
 ARCHS = {"qwen": 0, "qwen3_5": 1, "qwen4": 2}
 WEIGHT_FORMATS = {"bf16": 0, "fp8": 1, "q4_0": 2, "q4_0_q6": 3, "fp8_moe": 4}
 
-DTYPE_CODES = {"f32": 0, "bf16": 1, "f8e4m3": 2, "f16": 3, "u4": 4, "u2": 5, "i64": 7}
+DTYPE_CODES = {"f32": 0, "bf16": 1, "f8e4m3": 2, "f16": 3, "u4": 4, "u2": 5, "i64": 7, "q4_block": 8}
 DTYPE_NAMES = {code: name for name, code in DTYPE_CODES.items()}
 DTYPE_BITS = {"f32": 32, "bf16": 16, "f8e4m3": 8, "f16": 16, "u4": 4, "u2": 2, "i64": 64}
 # The NumPy array of a u4 tensor holds two codes in each uint8, so its last axis is half as long,
 # and that of a u2 tensor four, so its last axis is a quarter as long.
+# `q4_block` holds interleaved Q4_0 blocks (18 uint8 bytes per 32 elements: f16 scale + 16 nibble bytes).
 STORAGE = {
     "f32": np.float32, "bf16": np.uint16, "f8e4m3": np.uint8, "f16": np.float16,
-    "u4": np.uint8, "u2": np.uint8, "i64": np.int64,
+    "u4": np.uint8, "u2": np.uint8, "i64": np.int64, "q4_block": np.uint8,
 }
 
 # The weight matrices that an fp8 or q4_0 file quantizes. The kinds of a layer end the name.
@@ -502,6 +503,9 @@ def arch1_layer_shapes(config, layer, prefix=None):
 
 def storage_shape(dtype, shape):
     """The shape of the NumPy array that holds a tensor of this dtype and shape."""
+    if dtype == "q4_block":
+        assert shape[-1] % Q4_GROUP == 0, f"q4_block rows of {shape[-1]} are not groups of {Q4_GROUP}"
+        return (*shape[:-1], (shape[-1] // Q4_GROUP) * 18)
     per_byte = {"u4": 2, "u2": 4}.get(dtype, 1)
     assert shape[-1] % per_byte == 0, f"{dtype} rows of {shape[-1]} codes do not fill whole bytes"
     return (*shape[:-1], shape[-1] // per_byte)
@@ -551,13 +555,22 @@ def write_weight_file(path, config, tensors):
             if isinstance(entry_val, StreamedTensor):
                 dtype = entry_val.dtype
                 assert entry_val.shape == shape, f"{name}: streamed shape {entry_val.shape} for {shape}"
+                array = None
+            else:
+                dtype, array = resolve(entry_val)
+                assert tuple(array.shape) == storage_shape(dtype, shape), f"{name}: shape {array.shape} for {shape}"
+                assert array.dtype == STORAGE[dtype], f"{name}: storage {array.dtype} for {dtype}"
+            if dtype == "q4_block":
+                nbytes = (int(np.prod(shape)) // Q4_GROUP) * 18
+            else:
                 nbytes = int(np.prod(shape)) * DTYPE_BITS[dtype] // 8
-                dims = list(shape) + [0] * (4 - len(shape))
-                entry = name.encode("ascii").ljust(64, b"\0")
-                assert len(entry) == 64, f"{name}: the name is longer than 64 bytes"
-                entry += struct.pack("<8q", DTYPE_CODES[dtype], len(shape), *dims, offset, nbytes)
-                header[TABLE_OFFSET + index * ENTRY_BYTES : TABLE_OFFSET + (index + 1) * ENTRY_BYTES] = entry
-                out.seek(offset)
+            dims = list(shape) + [0] * (4 - len(shape))
+            entry = name.encode("ascii").ljust(64, b"\0")
+            assert len(entry) == 64, f"{name}: the name is longer than 64 bytes"
+            entry += struct.pack("<8q", DTYPE_CODES[dtype], len(shape), *dims, offset, nbytes)
+            header[TABLE_OFFSET + index * ENTRY_BYTES : TABLE_OFFSET + (index + 1) * ENTRY_BYTES] = entry
+            out.seek(offset)
+            if array is None:
                 written = 0
                 for chunk in entry_val.chunks_fn():
                     assert chunk.dtype == STORAGE[dtype], f"{name}: chunk storage {chunk.dtype} for {dtype}"
@@ -565,19 +578,8 @@ def write_weight_file(path, config, tensors):
                     out.write(buf.data)
                     written += buf.nbytes
                 assert written == nbytes, f"{name}: streamed {written} bytes, expected {nbytes}"
-                offset += -(-nbytes // ALIGNMENT) * ALIGNMENT
-                continue
-            dtype, array = resolve(entry_val)
-            assert tuple(array.shape) == storage_shape(dtype, shape), f"{name}: shape {array.shape} for {shape}"
-            assert array.dtype == STORAGE[dtype], f"{name}: storage {array.dtype} for {dtype}"
-            nbytes = int(np.prod(shape)) * DTYPE_BITS[dtype] // 8
-            dims = list(shape) + [0] * (4 - len(shape))
-            entry = name.encode("ascii").ljust(64, b"\0")
-            assert len(entry) == 64, f"{name}: the name is longer than 64 bytes"
-            entry += struct.pack("<8q", DTYPE_CODES[dtype], len(shape), *dims, offset, nbytes)
-            header[TABLE_OFFSET + index * ENTRY_BYTES : TABLE_OFFSET + (index + 1) * ENTRY_BYTES] = entry
-            out.seek(offset)
-            out.write(np.ascontiguousarray(array).data)
+            else:
+                out.write(np.ascontiguousarray(array).data)
             offset += -(-nbytes // ALIGNMENT) * ALIGNMENT
         out.truncate(offset)
         out.seek(0)
@@ -592,7 +594,7 @@ def read_weight_file(path):
     data = np.memmap(path, dtype=np.uint8, mode="r")
     assert bytes(data[0:8]) == MAGIC, f"{path}: not a weight file of the Qwen app"
     (version,) = struct.unpack_from("<q", data, 8)
-    assert version in CONFIG_INT_SLOTS, f"{path}: format version {version}, expected 1 or 2"
+    assert version in CONFIG_INT_SLOTS, f"{path}: format version {version}, expected 1, 2, or 3"
     slots = CONFIG_INT_SLOTS[version]
     words = struct.unpack_from(f"<{4 + slots}q", data, 8)
     count, alignment, table = words[1:4]
@@ -965,32 +967,30 @@ def _quantize_q4_0_entry(entry, scale_entry=None, importance=None):
         row_cursor, srow_cursor = 0, 0
         workers = max(1, (os.cpu_count() or 1) - 2)
         use_pool = rows * cols >= (1 << 24) and workers > 1
+
+        def next_scale_slice(chunk_rows):
+            nonlocal srow_cursor
+            if src_scales is None:
+                return None
+            chunk_srows = -(-chunk_rows // BLOCK)
+            cs = src_scales[srow_cursor : srow_cursor + chunk_srows]
+            srow_cursor += chunk_srows
+            return cs
+
         if use_pool:
             with concurrent.futures.ThreadPoolExecutor(workers) as pool:
                 pending = []
                 for chunk in entry.chunks_fn():
-                    chunk_rows = chunk.shape[0]
-                    cs = None
-                    if src_scales is not None:
-                        chunk_srows = -(-chunk_rows // BLOCK)
-                        cs = src_scales[srow_cursor : srow_cursor + chunk_srows]
-                        srow_cursor += chunk_srows
-                    pending.append(pool.submit(do_chunk, chunk, row_cursor, cs))
-                    row_cursor += chunk_rows
+                    pending.append(pool.submit(do_chunk, chunk, row_cursor, next_scale_slice(chunk.shape[0])))
+                    row_cursor += chunk.shape[0]
                     if len(pending) >= workers * 2:
                         pending.pop(0).result()
                 for fut in pending:
                     fut.result()
         else:
             for chunk in entry.chunks_fn():
-                chunk_rows = chunk.shape[0]
-                cs = None
-                if src_scales is not None:
-                    chunk_srows = -(-chunk_rows // BLOCK)
-                    cs = src_scales[srow_cursor : srow_cursor + chunk_srows]
-                    srow_cursor += chunk_srows
-                do_chunk(chunk, row_cursor, cs)
-                row_cursor += chunk_rows
+                do_chunk(chunk, row_cursor, next_scale_slice(chunk.shape[0]))
+                row_cursor += chunk.shape[0]
         assert row_cursor == rows, f"streamed {row_cursor} rows, expected {rows}"
         if src_scales is not None:
             assert srow_cursor == src_scales.shape[0], f"consumed {srow_cursor} scale rows, expected {src_scales.shape[0]}"

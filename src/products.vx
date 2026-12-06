@@ -13,8 +13,21 @@
 // generated token takes 0.3 to 0.6 ms less with the four products of this file.
 import core::num;
 import std::nn;
+import qwen::simd;
 
-pkg fn qkv_q4_blocks(q : &mut Tensor<f32, [?, ?], Memory::HBM>, k : &mut Tensor<f32, [?, ?], Memory::HBM>, v : &mut Tensor<f32, [?, ?], Memory::HBM>, w : &Tensor<u32, [?], Memory::HBM>, scales : &Tensor<f16, [?], Memory::HBM>, b : &Tensor<bf16, [?], Memory::HBM>, x : &Tensor<f32, [?], Memory::HBM>, q_heads : i32, kv_heads : i32, head_dim : i32, cols : i32) -> void {
+pkg fn qkv_q4_blocks(
+  q: &mut Tensor<f32, [?, ?], Memory::HBM>,
+  k: &mut Tensor<f32, [?, ?], Memory::HBM>,
+  v: &mut Tensor<f32, [?, ?], Memory::HBM>,
+  w: &Tensor<u32, [?], Memory::HBM>,
+  scales: &Tensor<f16, [?], Memory::HBM>,
+  b: &Tensor<bf16, [?], Memory::HBM>,
+  x: &Tensor<f32, [?], Memory::HBM>,
+  q_heads: i32,
+  kv_heads: i32,
+  head_dim: i32,
+  cols: i32
+) -> void {
   let heads = q_heads + 2 * kv_heads;
   nn_check_heads(q.extent(0), q.extent(1), q_heads, head_dim);
   nn_check_heads(k.extent(0), k.extent(1), kv_heads, head_dim);
@@ -106,7 +119,15 @@ pkg fn qkv_q4_blocks(q : &mut Tensor<f32, [?, ?], Memory::HBM>, k : &mut Tensor<
 }
 
 
-pkg fn matvec_q4_heads_add_blocks(y : &mut Tensor<f32, [?], Memory::HBM>, w : &Tensor<u32, [?], Memory::HBM>, scales : &Tensor<f16, [?], Memory::HBM>, x : &Tensor<f32, [?, ?], Memory::HBM>, rows : i32, heads : i32, head_dim : i32) -> void {
+pkg fn matvec_q4_heads_add_blocks(
+  y: &mut Tensor<f32, [?], Memory::HBM>,
+  w: &Tensor<u32, [?], Memory::HBM>,
+  scales: &Tensor<f16, [?], Memory::HBM>,
+  x: &Tensor<f32, [?, ?], Memory::HBM>,
+  rows: i32,
+  heads: i32,
+  head_dim: i32
+) -> void {
   let cols = heads * head_dim;
   nn_check_heads(x.extent(0), x.extent(1), heads, head_dim);
   nn_check_q4(w.len(), scales.len(), cols, rows, cols);
@@ -186,29 +207,38 @@ pkg fn matvec_q4_heads_add_blocks(y : &mut Tensor<f32, [?], Memory::HBM>, w : &T
 }
 
 
-pkg fn moe_swiglu_q4_blocks(out : &mut Tensor<f32, [?, ?], Memory::HBM>, w : &Tensor<u32, [?], Memory::HBM>, scales : &Tensor<f16, [?], Memory::HBM>, ids : &Tensor<i32, [?], Memory::HBM>, x : &Tensor<f32, [?], Memory::HBM>, k : i32, rows : i32, cols : i32, experts : i32) -> void {
+pkg fn moe_swiglu_q4_blocks(
+  out: &mut Tensor<f32, [?, ?], Memory::HBM>,
+  w: &Tensor<u32, [?], Memory::HBM>,
+  scales: &Tensor<f16, [?], Memory::HBM>,
+  ids: &Tensor<i32, [?], Memory::HBM>,
+  x: &Tensor<f32, [?], Memory::HBM>,
+  k: i32,
+  rows: i32,
+  cols: i32,
+  experts: i32
+) -> void {
   assert(k > 0 && ids.len() >= k && out.extent(0) >= k && out.extent(1) >= rows, "nn_moe_swiglu_q4: `ids` needs k values, and `out` a row of rows values for each");
-  assert(rows % 8 == 0, "nn_moe_swiglu_q4: rows must be a multiple of 8");
+  assert(rows % 4 == 0, "nn_moe_swiglu_q4: rows must be a multiple of 4");
   nn_check_q4(w.len(), scales.len(), x.len(), experts * 2 * rows, cols);
   let words = cols / 8;
   let groups = cols / 32;
   spawn on(Topology::Device) {
     for e in 0..k across blocks {
-      for rb in 0..rows / 8 across blocks {
+      for rb in 0..rows / 4 across blocks {
         let mut part = unsafe {
-          Tensor<f32, [2, 8, 32], Memory::SMEM>::uninit()
+          Tensor<f32, [2, 4, 32], Memory::SMEM>::uninit()
         };
-        // 2 SIMD groups of 4 rows each. The sums over the lanes of a SIMD group need no barrier.
+        // 2 SIMD groups of 2 gate + 2 up rows each, sharing xp[0..15] scaling across all 4 rows.
         for s in 0..2 across subgroups {
           for l in 0..32 across lanes(32) {
-            // acc[0..4] are the gate rows, and acc[4..8] the up rows that pair with them.
-            let mut acc = unsafe { Tensor<f32, [8]>::uninit() };
-            for j in 0..8 {
+            let mut acc = unsafe { Tensor<f32, [4]>::uninit() };
+            for j in 0..4 {
               acc[j] = 0.0;
             }
             let id = ids[e];
             assert(id >= 0 && id < experts, "nn_moe_swiglu_q4: an id is not the number of an expert");
-            let first = id * 2 * rows + rb * 8 + s * 4;
+            let first = id * 2 * rows + rb * 4 + s * 2;
             let mut i = l * 2;
             while i < words {
               let c = i * 8;
@@ -231,8 +261,8 @@ pkg fn moe_swiglu_q4_blocks(out : &mut Tensor<f32, [?, ?], Memory::HBM>, w : &Te
               xp[13] = xp[13] * 0.00000095367431640625;
               xp[14] = xp[14] * 0.000000059604644775390625;
               xp[15] = xp[15] * 0.0000000037252902984619140625;
-              for j in 0..8 {
-                let row = first + j % 4 + (j / 4) * rows;
+              for j in 0..4 {
+                let row = first + (j / 2) * rows + j % 2;
                 let at = row * words + i;
                 let w0 = w[at];
                 let w1 = w[at + 1];
@@ -245,23 +275,13 @@ pkg fn moe_swiglu_q4_blocks(out : &mut Tensor<f32, [?, ?], Memory::HBM>, w : &Te
             part[s][1][l] = acc[1];
             part[s][2][l] = acc[2];
             part[s][3][l] = acc[3];
-            part[s][4][l] = acc[4];
-            part[s][5][l] = acc[5];
-            part[s][6][l] = acc[6];
-            part[s][7][l] = acc[7];
           }
           let g0 = lanes::sum(&part[s][0], 32);
-          let u0 = lanes::sum(&part[s][4], 32);
-          out[e][rb * 8 + s * 4 + 0] = g0 / (1.0 + (0.0 - g0).fast_exp()) * u0;
           let g1 = lanes::sum(&part[s][1], 32);
-          let u1 = lanes::sum(&part[s][5], 32);
-          out[e][rb * 8 + s * 4 + 1] = g1 / (1.0 + (0.0 - g1).fast_exp()) * u1;
-          let g2 = lanes::sum(&part[s][2], 32);
-          let u2 = lanes::sum(&part[s][6], 32);
-          out[e][rb * 8 + s * 4 + 2] = g2 / (1.0 + (0.0 - g2).fast_exp()) * u2;
-          let g3 = lanes::sum(&part[s][3], 32);
-          let u3 = lanes::sum(&part[s][7], 32);
-          out[e][rb * 8 + s * 4 + 3] = g3 / (1.0 + (0.0 - g3).fast_exp()) * u3;
+          let u0 = lanes::sum(&part[s][2], 32);
+          let u1 = lanes::sum(&part[s][3], 32);
+          out[e][rb * 4 + s * 2 + 0] = g0 / (1.0 + (0.0 - g0).fast_exp()) * u0;
+          out[e][rb * 4 + s * 2 + 1] = g1 / (1.0 + (0.0 - g1).fast_exp()) * u1;
         }
       }
     }
@@ -270,7 +290,18 @@ pkg fn moe_swiglu_q4_blocks(out : &mut Tensor<f32, [?, ?], Memory::HBM>, w : &Te
 }
 
 
-pkg fn moe_down_q4_add_blocks(y : &mut Tensor<f32, [?], Memory::HBM>, w : &Tensor<u32, [?], Memory::HBM>, scales : &Tensor<f16, [?], Memory::HBM>, ids : &Tensor<i32, [?], Memory::HBM>, weights : &Tensor<f32, [?], Memory::HBM>, h : &Tensor<f32, [?, ?], Memory::HBM>, k : i32, rows : i32, cols : i32, experts : i32) -> void {
+pkg fn moe_down_q4_add_blocks(
+  y: &mut Tensor<f32, [?], Memory::HBM>,
+  w: &Tensor<u32, [?], Memory::HBM>,
+  scales: &Tensor<f16, [?], Memory::HBM>,
+  ids: &Tensor<i32, [?], Memory::HBM>,
+  weights: &Tensor<f32, [?], Memory::HBM>,
+  h: &Tensor<f32, [?, ?], Memory::HBM>,
+  k: i32,
+  rows: i32,
+  cols: i32,
+  experts: i32
+) -> void {
   assert(k > 0 && ids.len() >= k && weights.len() >= k && h.extent(0) >= k && h.extent(1) >= cols, "nn_moe_down_q4_add: `ids` and `weights` need k values, and `h` a row of cols values for each");
   nn_check_q4(w.len(), scales.len(), cols, experts * rows, cols);
   assert(rows % 8 == 0 && y.len() >= rows, "nn q4: rows must be a multiple of 8, and the output needs rows values");
@@ -281,14 +312,13 @@ pkg fn moe_down_q4_add_blocks(y : &mut Tensor<f32, [?], Memory::HBM>, w : &Tenso
       let mut part = unsafe {
         Tensor<f32, [2, 4, 32], Memory::SMEM>::uninit()
       };
-      // 2 SIMD groups of 4 rows each. The sums over the lanes of a SIMD group need no barrier.
+      // 2 SIMD groups of 4 rows each, reusing h[e] loads and xp[0..15] scaling across 4 rows.
       for s in 0..2 across subgroups {
         for l in 0..32 across lanes(32) {
           let mut acc = unsafe { Tensor<f32, [4]>::uninit() };
           for j in 0..4 {
             acc[j] = 0.0;
           }
-          // Step n of the block takes 2 words of each row of expert n / pairs.
           let pairs = words / 2;
           let mut n = l;
           while n < k * pairs {
@@ -341,6 +371,461 @@ pkg fn moe_down_q4_add_blocks(y : &mut Tensor<f32, [?], Memory::HBM>, w : &Tenso
         y[rb * 8 + s * 4 + 1] = y[rb * 8 + s * 4 + 1] + s1;
         y[rb * 8 + s * 4 + 2] = y[rb * 8 + s * 4 + 2] + s2;
         y[rb * 8 + s * 4 + 3] = y[rb * 8 + s * 4 + 3] + s3;
+      }
+    }
+  }
+  return;
+}
+
+/// High-occupancy Q4_0 matvec: 4 warps of 2 rows per block (`rows % 8 == 0`, `cols % 32 == 0`).
+/// Doubles/quadruples active warps per SM vs 1-warp-per-8-rows `nn_matvec_q4` with half the
+/// per-thread accumulator registers.
+pkg fn matvec_q4_fast(
+  y: &mut Tensor<f32, [?], Memory::HBM>,
+  w: &Tensor<u32, [?], Memory::HBM>,
+  scales: &Tensor<f16, [?], Memory::HBM>,
+  x: &Tensor<f32, [?], Memory::HBM>,
+  rows: i32,
+  cols: i32
+) -> void {
+  nn_check_q4(w.len(), scales.len(), x.len(), rows, cols);
+  assert(rows % 8 == 0 && y.len() >= rows, "matvec_q4_fast: rows must be a multiple of 8");
+  let words = cols / 8;
+  let groups = cols / 32;
+  spawn on(Topology::Device) {
+    for rb in 0..rows / 8 across blocks {
+      let mut part = unsafe {
+        Tensor<f32, [4, 2, 32], Memory::SMEM>::uninit()
+      };
+      for s in 0..4 across subgroups {
+        for l in 0..32 across lanes(32) {
+          let first = rb * 8 + s * 2;
+          let mut a0 : f32 = 0.0;
+          let mut a1 : f32 = 0.0;
+          let mut i = l * 2;
+          while i < words {
+            let c = i * 8;
+            let mut xp = unsafe { Tensor<f32, [16]>::uninit() };
+            for t in 0..16 {
+              xp[t] = x[c + t];
+            }
+            let sum8 = 8.0 * (xp[0] + xp[1] + xp[2] + xp[3] + xp[4] + xp[5] + xp[6] + xp[7] + xp[8] + xp[9] + xp[10] + xp[11] + xp[12] + xp[13] + xp[14] + xp[15]);
+            xp[1] = xp[1] * 0.0625;
+            xp[2] = xp[2] * 0.00390625;
+            xp[3] = xp[3] * 0.000244140625;
+            xp[4] = xp[4] * 0.0000152587890625;
+            xp[5] = xp[5] * 0.00000095367431640625;
+            xp[6] = xp[6] * 0.000000059604644775390625;
+            xp[7] = xp[7] * 0.0000000037252902984619140625;
+            xp[9] = xp[9] * 0.0625;
+            xp[10] = xp[10] * 0.00390625;
+            xp[11] = xp[11] * 0.000244140625;
+            xp[12] = xp[12] * 0.0000152587890625;
+            xp[13] = xp[13] * 0.00000095367431640625;
+            xp[14] = xp[14] * 0.000000059604644775390625;
+            xp[15] = xp[15] * 0.0000000037252902984619140625;
+            let gidx = i / 4;
+            let at0 = first * words + i;
+            let w00 = w[at0];
+            let w01 = w[at0 + 1];
+            let d0 = ((w00 & 15u32) as f32) * xp[0] + ((w00 & 240u32) as f32) * xp[1] + ((w00 & 3840u32) as f32) * xp[2] + ((w00 & 61440u32) as f32) * xp[3] + ((w00 & 983040u32) as f32) * xp[4] + ((w00 & 15728640u32) as f32) * xp[5] + ((w00 & 251658240u32) as f32) * xp[6] + ((w00 & 4026531840u32) as f32) * xp[7] + ((w01 & 15u32) as f32) * xp[8] + ((w01 & 240u32) as f32) * xp[9] + ((w01 & 3840u32) as f32) * xp[10] + ((w01 & 61440u32) as f32) * xp[11] + ((w01 & 983040u32) as f32) * xp[12] + ((w01 & 15728640u32) as f32) * xp[13] + ((w01 & 251658240u32) as f32) * xp[14] + ((w01 & 4026531840u32) as f32) * xp[15];
+            a0 = a0 + (d0 - sum8) * (scales[first * groups + gidx] as f32);
+            let at1 = (first + 1) * words + i;
+            let w10 = w[at1];
+            let w11 = w[at1 + 1];
+            let d1 = ((w10 & 15u32) as f32) * xp[0] + ((w10 & 240u32) as f32) * xp[1] + ((w10 & 3840u32) as f32) * xp[2] + ((w10 & 61440u32) as f32) * xp[3] + ((w10 & 983040u32) as f32) * xp[4] + ((w10 & 15728640u32) as f32) * xp[5] + ((w10 & 251658240u32) as f32) * xp[6] + ((w10 & 4026531840u32) as f32) * xp[7] + ((w11 & 15u32) as f32) * xp[8] + ((w11 & 240u32) as f32) * xp[9] + ((w11 & 3840u32) as f32) * xp[10] + ((w11 & 61440u32) as f32) * xp[11] + ((w11 & 983040u32) as f32) * xp[12] + ((w11 & 15728640u32) as f32) * xp[13] + ((w11 & 251658240u32) as f32) * xp[14] + ((w11 & 4026531840u32) as f32) * xp[15];
+            a1 = a1 + (d1 - sum8) * (scales[(first + 1) * groups + gidx] as f32);
+            i = i + 64;
+          }
+          part[s][0][l] = a0;
+          part[s][1][l] = a1;
+        }
+        let s0 = lanes::sum(&part[s][0], 32);
+        let s1 = lanes::sum(&part[s][1], 32);
+        y[rb * 8 + s * 2 + 0] = s0;
+        y[rb * 8 + s * 2 + 1] = s1;
+      }
+    }
+  }
+  return;
+}
+
+/// High-occupancy single-expert SwiGLU for the Qwen4 shared expert (`k = 1`, `rows % 4 == 0`).
+/// Launches 4 warps per block with 1 gate + 1 up row per warp (512 warps for rows=512).
+pkg fn shared_swiglu_q4(
+  out: &mut Tensor<f32, [?, ?], Memory::HBM>,
+  w: &Tensor<u32, [?], Memory::HBM>,
+  scales: &Tensor<f16, [?], Memory::HBM>,
+  x: &Tensor<f32, [?], Memory::HBM>,
+  rows: i32,
+  cols: i32
+) -> void {
+  assert(rows % 4 == 0 && out.extent(0) >= 1 && out.extent(1) >= rows, "shared_swiglu_q4: rows must be a multiple of 4");
+  nn_check_q4(w.len(), scales.len(), x.len(), 2 * rows, cols);
+  let words = cols / 8;
+  let groups = cols / 32;
+  spawn on(Topology::Device) {
+    for rb in 0..rows / 4 across blocks {
+      let mut part = unsafe {
+        Tensor<f32, [4, 2, 32], Memory::SMEM>::uninit()
+      };
+      for s in 0..4 across subgroups {
+        for l in 0..32 across lanes(32) {
+          let rg = rb * 4 + s;
+          let ru = rg + rows;
+          let mut ag : f32 = 0.0;
+          let mut au : f32 = 0.0;
+          let mut i = l * 2;
+          while i < words {
+            let c = i * 8;
+            let mut xp = unsafe { Tensor<f32, [16]>::uninit() };
+            for t in 0..16 {
+              xp[t] = x[c + t];
+            }
+            let sum8 = 8.0 * (xp[0] + xp[1] + xp[2] + xp[3] + xp[4] + xp[5] + xp[6] + xp[7] + xp[8] + xp[9] + xp[10] + xp[11] + xp[12] + xp[13] + xp[14] + xp[15]);
+            xp[1] = xp[1] * 0.0625;
+            xp[2] = xp[2] * 0.00390625;
+            xp[3] = xp[3] * 0.000244140625;
+            xp[4] = xp[4] * 0.0000152587890625;
+            xp[5] = xp[5] * 0.00000095367431640625;
+            xp[6] = xp[6] * 0.000000059604644775390625;
+            xp[7] = xp[7] * 0.0000000037252902984619140625;
+            xp[9] = xp[9] * 0.0625;
+            xp[10] = xp[10] * 0.00390625;
+            xp[11] = xp[11] * 0.000244140625;
+            xp[12] = xp[12] * 0.0000152587890625;
+            xp[13] = xp[13] * 0.00000095367431640625;
+            xp[14] = xp[14] * 0.000000059604644775390625;
+            xp[15] = xp[15] * 0.0000000037252902984619140625;
+            let gidx = i / 4;
+            let atg = rg * words + i;
+            let wg0 = w[atg];
+            let wg1 = w[atg + 1];
+            let dg = ((wg0 & 15u32) as f32) * xp[0] + ((wg0 & 240u32) as f32) * xp[1] + ((wg0 & 3840u32) as f32) * xp[2] + ((wg0 & 61440u32) as f32) * xp[3] + ((wg0 & 983040u32) as f32) * xp[4] + ((wg0 & 15728640u32) as f32) * xp[5] + ((wg0 & 251658240u32) as f32) * xp[6] + ((wg0 & 4026531840u32) as f32) * xp[7] + ((wg1 & 15u32) as f32) * xp[8] + ((wg1 & 240u32) as f32) * xp[9] + ((wg1 & 3840u32) as f32) * xp[10] + ((wg1 & 61440u32) as f32) * xp[11] + ((wg1 & 983040u32) as f32) * xp[12] + ((wg1 & 15728640u32) as f32) * xp[13] + ((wg1 & 251658240u32) as f32) * xp[14] + ((wg1 & 4026531840u32) as f32) * xp[15];
+            ag = ag + (dg - sum8) * (scales[rg * groups + gidx] as f32);
+            let atu = ru * words + i;
+            let wu0 = w[atu];
+            let wu1 = w[atu + 1];
+            let du = ((wu0 & 15u32) as f32) * xp[0] + ((wu0 & 240u32) as f32) * xp[1] + ((wu0 & 3840u32) as f32) * xp[2] + ((wu0 & 61440u32) as f32) * xp[3] + ((wu0 & 983040u32) as f32) * xp[4] + ((wu0 & 15728640u32) as f32) * xp[5] + ((wu0 & 251658240u32) as f32) * xp[6] + ((wu0 & 4026531840u32) as f32) * xp[7] + ((wu1 & 15u32) as f32) * xp[8] + ((wu1 & 240u32) as f32) * xp[9] + ((wu1 & 3840u32) as f32) * xp[10] + ((wu1 & 61440u32) as f32) * xp[11] + ((wu1 & 983040u32) as f32) * xp[12] + ((wu1 & 15728640u32) as f32) * xp[13] + ((wu1 & 251658240u32) as f32) * xp[14] + ((wu1 & 4026531840u32) as f32) * xp[15];
+            au = au + (du - sum8) * (scales[ru * groups + gidx] as f32);
+            i = i + 64;
+          }
+          part[s][0][l] = ag;
+          part[s][1][l] = au;
+        }
+        let g = lanes::sum(&part[s][0], 32);
+        let u = lanes::sum(&part[s][1], 32);
+        out[0][rb * 4 + s] = g / (1.0 + (0.0 - g).fast_exp()) * u;
+      }
+    }
+  }
+  return;
+}
+
+/// Shared expert down projection with fused sigmoid gate (`router_logits[gate_idx]`) that writes
+/// directly to `y` (no prior zeroing of `y` or separate `q4_shared_gate` kernel needed).
+pkg fn shared_down_q4_write(
+  y: &mut Tensor<f32, [?], Memory::HBM>,
+  w: &Tensor<u32, [?], Memory::HBM>,
+  scales: &Tensor<f16, [?], Memory::HBM>,
+  router_logits: &Tensor<f32, [?], Memory::HBM>,
+  h: &Tensor<f32, [?, ?], Memory::HBM>,
+  rows: i32,
+  cols: i32,
+  gate_idx: i32
+) -> void {
+  assert(rows % 8 == 0 && y.len() >= rows && h.extent(0) >= 1 && h.extent(1) >= cols, "shared_down_q4_write: invalid shape");
+  nn_check_q4(w.len(), scales.len(), cols, rows, cols);
+  let words = cols / 8;
+  let groups = cols / 32;
+  spawn on(Topology::Device) {
+    for rb in 0..rows / 8 across blocks {
+      let mut part = unsafe {
+        Tensor<f32, [4, 2, 32], Memory::SMEM>::uninit()
+      };
+      for s in 0..4 across subgroups {
+        for l in 0..32 across lanes(32) {
+          let first = rb * 8 + s * 2;
+          let mut a0 : f32 = 0.0;
+          let mut a1 : f32 = 0.0;
+          let mut i = l * 2;
+          while i < words {
+            let c = i * 8;
+            let mut xp = unsafe { Tensor<f32, [16]>::uninit() };
+            for t in 0..16 {
+              xp[t] = h[0][c + t];
+            }
+            let sum8 = 8.0 * (xp[0] + xp[1] + xp[2] + xp[3] + xp[4] + xp[5] + xp[6] + xp[7] + xp[8] + xp[9] + xp[10] + xp[11] + xp[12] + xp[13] + xp[14] + xp[15]);
+            xp[1] = xp[1] * 0.0625;
+            xp[2] = xp[2] * 0.00390625;
+            xp[3] = xp[3] * 0.000244140625;
+            xp[4] = xp[4] * 0.0000152587890625;
+            xp[5] = xp[5] * 0.00000095367431640625;
+            xp[6] = xp[6] * 0.000000059604644775390625;
+            xp[7] = xp[7] * 0.0000000037252902984619140625;
+            xp[9] = xp[9] * 0.0625;
+            xp[10] = xp[10] * 0.00390625;
+            xp[11] = xp[11] * 0.000244140625;
+            xp[12] = xp[12] * 0.0000152587890625;
+            xp[13] = xp[13] * 0.00000095367431640625;
+            xp[14] = xp[14] * 0.000000059604644775390625;
+            xp[15] = xp[15] * 0.0000000037252902984619140625;
+            let gidx = i / 4;
+            let at0 = first * words + i;
+            let w00 = w[at0];
+            let w01 = w[at0 + 1];
+            let d0 = ((w00 & 15u32) as f32) * xp[0] + ((w00 & 240u32) as f32) * xp[1] + ((w00 & 3840u32) as f32) * xp[2] + ((w00 & 61440u32) as f32) * xp[3] + ((w00 & 983040u32) as f32) * xp[4] + ((w00 & 15728640u32) as f32) * xp[5] + ((w00 & 251658240u32) as f32) * xp[6] + ((w00 & 4026531840u32) as f32) * xp[7] + ((w01 & 15u32) as f32) * xp[8] + ((w01 & 240u32) as f32) * xp[9] + ((w01 & 3840u32) as f32) * xp[10] + ((w01 & 61440u32) as f32) * xp[11] + ((w01 & 983040u32) as f32) * xp[12] + ((w01 & 15728640u32) as f32) * xp[13] + ((w01 & 251658240u32) as f32) * xp[14] + ((w01 & 4026531840u32) as f32) * xp[15];
+            a0 = a0 + (d0 - sum8) * (scales[first * groups + gidx] as f32);
+            let at1 = (first + 1) * words + i;
+            let w10 = w[at1];
+            let w11 = w[at1 + 1];
+            let d1 = ((w10 & 15u32) as f32) * xp[0] + ((w10 & 240u32) as f32) * xp[1] + ((w10 & 3840u32) as f32) * xp[2] + ((w10 & 61440u32) as f32) * xp[3] + ((w10 & 983040u32) as f32) * xp[4] + ((w10 & 15728640u32) as f32) * xp[5] + ((w10 & 251658240u32) as f32) * xp[6] + ((w10 & 4026531840u32) as f32) * xp[7] + ((w11 & 15u32) as f32) * xp[8] + ((w11 & 240u32) as f32) * xp[9] + ((w11 & 3840u32) as f32) * xp[10] + ((w11 & 61440u32) as f32) * xp[11] + ((w11 & 983040u32) as f32) * xp[12] + ((w11 & 15728640u32) as f32) * xp[13] + ((w11 & 251658240u32) as f32) * xp[14] + ((w11 & 4026531840u32) as f32) * xp[15];
+            a1 = a1 + (d1 - sum8) * (scales[(first + 1) * groups + gidx] as f32);
+            i = i + 64;
+          }
+          part[s][0][l] = a0;
+          part[s][1][l] = a1;
+        }
+        let sw = 1.0 / (1.0 + (0.0 - router_logits[gate_idx]).fast_exp());
+        let s0 = lanes::sum(&part[s][0], 32);
+        let s1 = lanes::sum(&part[s][1], 32);
+        y[rb * 8 + s * 2 + 0] = sw * s0;
+        y[rb * 8 + s * 2 + 1] = sw * s1;
+      }
+    }
+  }
+  return;
+}
+
+/// Fused Qwen4 Hyper-Connection down projection (Q4_0) + scale-SiLU + optional BF16 inject
+/// projection + `2 * sigmoid(v / hc)`. Each Q4 block handles 2 rows sharing `xp[0..15]` (halving
+/// `xn` L2 traffic and power-of-16 scaling work), and each BF16 inject block unrolls 8x.
+pkg fn hc_down_silu_inject_q4(
+  lo: &mut Tensor<f32, [?], Memory::HBM>,
+  inject: &mut Tensor<f32, [?], Memory::HBM>,
+  w_down: &Tensor<u32, [?], Memory::HBM>,
+  s_down: &Tensor<f16, [?], Memory::HBM>,
+  w_inject: &Tensor<bf16, [?], Memory::HBM>,
+  xn: &Tensor<f32, [?], Memory::HBM>,
+  lr: i32,
+  hc: i32,
+  cols: i32,
+  half_lr: i32,
+  nblocks: i32
+) -> void {
+  nn_check_q4(w_down.len(), s_down.len(), xn.len(), lr, cols);
+  assert(lr == half_lr * 2 && cols % 8 == 0, "hc_down_silu_inject_q4: lr must be even and cols a multiple of 8");
+  let words = cols / 8;
+  let groups = cols / 32;
+  let inv_hc = 1.0 / (hc as f32);
+  spawn on(Topology::Device) {
+    for b in 0..nblocks across blocks {
+      let mut part0 = unsafe { Tensor<f32, [128], Memory::SMEM>::uninit() };
+      let mut part1 = unsafe { Tensor<f32, [128], Memory::SMEM>::uninit() };
+      for t in 0..128 across lanes {
+        let mut a0 : f32 = 0.0;
+        let mut a1 : f32 = 0.0;
+        if b < half_lr {
+          let r0 = b * 2;
+          let r1 = r0 + 1;
+          let mut i = t * 2;
+          while i < words {
+            let c = i * 8;
+            let mut xp = unsafe { Tensor<f32, [16]>::uninit() };
+            for k in 0..16 {
+              xp[k] = xn[c + k];
+            }
+            let sum8 = 8.0 * (xp[0] + xp[1] + xp[2] + xp[3] + xp[4] + xp[5] + xp[6] + xp[7] + xp[8] + xp[9] + xp[10] + xp[11] + xp[12] + xp[13] + xp[14] + xp[15]);
+            xp[1] = xp[1] * 0.0625;
+            xp[2] = xp[2] * 0.00390625;
+            xp[3] = xp[3] * 0.000244140625;
+            xp[4] = xp[4] * 0.0000152587890625;
+            xp[5] = xp[5] * 0.00000095367431640625;
+            xp[6] = xp[6] * 0.000000059604644775390625;
+            xp[7] = xp[7] * 0.0000000037252902984619140625;
+            xp[9] = xp[9] * 0.0625;
+            xp[10] = xp[10] * 0.00390625;
+            xp[11] = xp[11] * 0.000244140625;
+            xp[12] = xp[12] * 0.0000152587890625;
+            xp[13] = xp[13] * 0.00000095367431640625;
+            xp[14] = xp[14] * 0.000000059604644775390625;
+            xp[15] = xp[15] * 0.0000000037252902984619140625;
+            let gidx = i / 4;
+            let at0 = r0 * words + i;
+            let w00 = w_down[at0];
+            let w01 = w_down[at0 + 1];
+            let d0 = ((w00 & 15u32) as f32) * xp[0] + ((w00 & 240u32) as f32) * xp[1] + ((w00 & 3840u32) as f32) * xp[2] + ((w00 & 61440u32) as f32) * xp[3] + ((w00 & 983040u32) as f32) * xp[4] + ((w00 & 15728640u32) as f32) * xp[5] + ((w00 & 251658240u32) as f32) * xp[6] + ((w00 & 4026531840u32) as f32) * xp[7] + ((w01 & 15u32) as f32) * xp[8] + ((w01 & 240u32) as f32) * xp[9] + ((w01 & 3840u32) as f32) * xp[10] + ((w01 & 61440u32) as f32) * xp[11] + ((w01 & 983040u32) as f32) * xp[12] + ((w01 & 15728640u32) as f32) * xp[13] + ((w01 & 251658240u32) as f32) * xp[14] + ((w01 & 4026531840u32) as f32) * xp[15];
+            a0 = a0 + (d0 - sum8) * (s_down[r0 * groups + gidx] as f32);
+            let at1 = r1 * words + i;
+            let w10 = w_down[at1];
+            let w11 = w_down[at1 + 1];
+            let d1 = ((w10 & 15u32) as f32) * xp[0] + ((w10 & 240u32) as f32) * xp[1] + ((w10 & 3840u32) as f32) * xp[2] + ((w10 & 61440u32) as f32) * xp[3] + ((w10 & 983040u32) as f32) * xp[4] + ((w10 & 15728640u32) as f32) * xp[5] + ((w10 & 251658240u32) as f32) * xp[6] + ((w10 & 4026531840u32) as f32) * xp[7] + ((w11 & 15u32) as f32) * xp[8] + ((w11 & 240u32) as f32) * xp[9] + ((w11 & 3840u32) as f32) * xp[10] + ((w11 & 61440u32) as f32) * xp[11] + ((w11 & 983040u32) as f32) * xp[12] + ((w11 & 15728640u32) as f32) * xp[13] + ((w11 & 251658240u32) as f32) * xp[14] + ((w11 & 4026531840u32) as f32) * xp[15];
+            a1 = a1 + (d1 - sum8) * (s_down[r1 * groups + gidx] as f32);
+            i = i + 256;
+          }
+        } else {
+          let g = b - half_lr;
+          let base = g * cols;
+          let mut j = t * 8;
+          while j < cols {
+            a0 = a0
+            + (w_inject[base + j] as f32) * xn[j]
+            + (w_inject[base + j + 1] as f32) * xn[j + 1]
+            + (w_inject[base + j + 2] as f32) * xn[j + 2]
+            + (w_inject[base + j + 3] as f32) * xn[j + 3]
+            + (w_inject[base + j + 4] as f32) * xn[j + 4]
+            + (w_inject[base + j + 5] as f32) * xn[j + 5]
+            + (w_inject[base + j + 6] as f32) * xn[j + 6]
+            + (w_inject[base + j + 7] as f32) * xn[j + 7];
+            j = j + 1024;
+          }
+        }
+        part0[t] = a0;
+        part1[t] = a1;
+      }
+      let tot0 = lanes::sum(&part0, 128);
+      let tot1 = lanes::sum(&part1, 128);
+      if b < half_lr {
+        let v0 = tot0 * inv_hc;
+        let v1 = tot1 * inv_hc;
+        lo[b * 2] = v0 / (1.0 + (0.0 - v0).fast_exp());
+        lo[b * 2 + 1] = v1 / (1.0 + (0.0 - v1).fast_exp());
+      } else {
+        let v0 = tot0 * inv_hc;
+        inject[b - half_lr] = 2.0 / (1.0 + (0.0 - v0).fast_exp());
+      }
+    }
+  }
+  return;
+}
+
+/// Fused Qwen4 Hyper-Connection up projection (Q4_0) + gated stream weighted mean:
+/// `out[d] = (1/hc) * sum_{g=0..hc-1} xn[g*hidden + d] * sigmoid((w_up[g*hidden + d] . lo))`.
+/// When `lr == 256` (`words == 32`), hoists `lo` loads and power-of-16 scaling outside the
+/// stream loop and uses direct `simd_sum` warp shuffles with zero SMEM reduction traffic.
+pkg fn hc_up_weighted_mean_q4(
+  out: &mut Tensor<f32, [?], Memory::HBM>,
+  w_up: &Tensor<u32, [?], Memory::HBM>,
+  s_up: &Tensor<f16, [?], Memory::HBM>,
+  lo: &Tensor<f32, [?], Memory::HBM>,
+  xn: &Tensor<f32, [?], Memory::HBM>,
+  hc: i32,
+  hidden: i32,
+  lr: i32
+) -> void {
+  nn_check_q4(w_up.len(), s_up.len(), lo.len(), hc * hidden, lr);
+  assert(hidden % 8 == 0 && out.len() >= hidden && xn.len() >= hc * hidden, "hc_up_weighted_mean_q4: invalid shape");
+  let words = lr / 8;
+  let groups = lr / 32;
+  let inv_hc = 1.0 / (hc as f32);
+  if words == 32 {
+    spawn on(Topology::Device) {
+      for db in 0..hidden / 8 across blocks {
+        let mut obuf = unsafe { Tensor<f32, [4, 2], Memory::SMEM>::uninit() };
+        for s in 0..4 across subgroups {
+          for l in 0..32 across lanes(32) {
+            let d0 = db * 8 + s * 2;
+            let d1 = d0 + 1;
+            let c = l * 8;
+            let x0 = lo[c];
+            let x1 = lo[c + 1];
+            let x2 = lo[c + 2];
+            let x3 = lo[c + 3];
+            let x4 = lo[c + 4];
+            let x5 = lo[c + 5];
+            let x6 = lo[c + 6];
+            let x7 = lo[c + 7];
+            let sum8 = 8.0 * (x0 + x1 + x2 + x3 + x4 + x5 + x6 + x7);
+            let p1 = x1 * 0.0625;
+            let p2 = x2 * 0.00390625;
+            let p3 = x3 * 0.000244140625;
+            let p4 = x4 * 0.0000152587890625;
+            let p5 = x5 * 0.00000095367431640625;
+            let p6 = x6 * 0.000000059604644775390625;
+            let p7 = x7 * 0.0000000037252902984619140625;
+            let gidx = l / 4;
+            let mut sum0 : f32 = 0.0;
+            let mut sum1 : f32 = 0.0;
+            for g in 0..hc {
+              let row0 = g * hidden + d0;
+              let row1 = g * hidden + d1;
+              let w0 = w_up[row0 * 32 + l];
+              let dot0 = ((w0 & 15u32) as f32) * x0 + ((w0 & 240u32) as f32) * p1 + ((w0 & 3840u32) as f32) * p2 + ((w0 & 61440u32) as f32) * p3 + ((w0 & 983040u32) as f32) * p4 + ((w0 & 15728640u32) as f32) * p5 + ((w0 & 251658240u32) as f32) * p6 + ((w0 & 4026531840u32) as f32) * p7;
+              let gl0 = simd_sum((dot0 - sum8) * (s_up[row0 * 8 + gidx] as f32));
+              let w1 = w_up[row1 * 32 + l];
+              let dot1 = ((w1 & 15u32) as f32) * x0 + ((w1 & 240u32) as f32) * p1 + ((w1 & 3840u32) as f32) * p2 + ((w1 & 61440u32) as f32) * p3 + ((w1 & 983040u32) as f32) * p4 + ((w1 & 15728640u32) as f32) * p5 + ((w1 & 251658240u32) as f32) * p6 + ((w1 & 4026531840u32) as f32) * p7;
+              let gl1 = simd_sum((dot1 - sum8) * (s_up[row1 * 8 + gidx] as f32));
+              if l == 0 {
+                sum0 = sum0 + xn[row0] / (1.0 + (0.0 - gl0).fast_exp());
+                sum1 = sum1 + xn[row1] / (1.0 + (0.0 - gl1).fast_exp());
+              }
+            }
+            if l == 0 {
+              obuf[s][0] = sum0 * inv_hc;
+              obuf[s][1] = sum1 * inv_hc;
+            }
+          }
+          out[db * 8 + s * 2 + 0] = obuf[s][0];
+          out[db * 8 + s * 2 + 1] = obuf[s][1];
+        }
+      }
+    }
+    return;
+  }
+  spawn on(Topology::Device) {
+    for db in 0..hidden / 8 across blocks {
+      let mut part = unsafe {
+        Tensor<f32, [4, 2, 32], Memory::SMEM>::uninit()
+      };
+      for s in 0..4 across subgroups {
+        let d0 = db * 8 + s * 2;
+        let d1 = d0 + 1;
+        let mut sum0 : f32 = 0.0;
+        let mut sum1 : f32 = 0.0;
+        for g in 0..hc {
+          let row0 = g * hidden + d0;
+          let row1 = g * hidden + d1;
+          for l in 0..32 across lanes(32) {
+            let mut a0 : f32 = 0.0;
+            let mut a1 : f32 = 0.0;
+            let mut i = l;
+            while i < words {
+              let c = i * 8;
+              let x0 = lo[c];
+              let x1 = lo[c + 1];
+              let x2 = lo[c + 2];
+              let x3 = lo[c + 3];
+              let x4 = lo[c + 4];
+              let x5 = lo[c + 5];
+              let x6 = lo[c + 6];
+              let x7 = lo[c + 7];
+              let sum8 = 8.0 * (x0 + x1 + x2 + x3 + x4 + x5 + x6 + x7);
+              let p1 = x1 * 0.0625;
+              let p2 = x2 * 0.00390625;
+              let p3 = x3 * 0.000244140625;
+              let p4 = x4 * 0.0000152587890625;
+              let p5 = x5 * 0.00000095367431640625;
+              let p6 = x6 * 0.000000059604644775390625;
+              let p7 = x7 * 0.0000000037252902984619140625;
+              let gidx = i / 4;
+              let w0 = w_up[row0 * words + i];
+              let dot0 = ((w0 & 15u32) as f32) * x0 + ((w0 & 240u32) as f32) * p1 + ((w0 & 3840u32) as f32) * p2 + ((w0 & 61440u32) as f32) * p3 + ((w0 & 983040u32) as f32) * p4 + ((w0 & 15728640u32) as f32) * p5 + ((w0 & 251658240u32) as f32) * p6 + ((w0 & 4026531840u32) as f32) * p7;
+              a0 = a0 + (dot0 - sum8) * (s_up[row0 * groups + gidx] as f32);
+              let w1 = w_up[row1 * words + i];
+              let dot1 = ((w1 & 15u32) as f32) * x0 + ((w1 & 240u32) as f32) * p1 + ((w1 & 3840u32) as f32) * p2 + ((w1 & 61440u32) as f32) * p3 + ((w1 & 983040u32) as f32) * p4 + ((w1 & 15728640u32) as f32) * p5 + ((w1 & 251658240u32) as f32) * p6 + ((w1 & 4026531840u32) as f32) * p7;
+              a1 = a1 + (dot1 - sum8) * (s_up[row1 * groups + gidx] as f32);
+              i = i + 32;
+            }
+            part[s][0][l] = a0;
+            part[s][1][l] = a1;
+          }
+          let gl0 = lanes::sum(&part[s][0], 32);
+          let gl1 = lanes::sum(&part[s][1], 32);
+          sum0 = sum0 + xn[row0] / (1.0 + (0.0 - gl0).fast_exp());
+          sum1 = sum1 + xn[row1] / (1.0 + (0.0 - gl1).fast_exp());
+        }
+        out[d0] = sum0 * inv_hc;
+        out[d1] = sum1 * inv_hc;
       }
     }
   }

@@ -196,7 +196,7 @@ pkg fn pf35_add_rms_norm(
 /// The convolution, the SiLU and the L2 norms of the n tokens of the chunk, as `deltanet_conv` for
 /// each. Block (t, h) is one SIMD group for head h of token t, and lane l does its channels 4 l to
 /// 4 l + 3. The inputs before the chunk come from `conv_state`, which this kernel does not change.
-fn pf_dn_conv(
+pkg fn pf_dn_conv(
   qn: &mut Tensor<f32, [?, ?, ?], Memory::HBM>,
   kn: &mut Tensor<f32, [?, ?, ?], Memory::HBM>,
   vv: &mut Tensor<f32, [?, ?, ?], Memory::HBM>,
@@ -257,7 +257,7 @@ fn pf_dn_conv(
 }
 
 /// The inputs of the convolution after the chunk: the last 3 of the chunk and of the state before.
-fn pf_dn_conv_state(
+pkg fn pf_dn_conv_state(
   conv_state: &mut Tensor<f32, [?, ?, ?], Memory::HBM>,
   proj: &Tensor<f32, [?, ?], Memory::HBM>,
   n: i32,
@@ -287,7 +287,7 @@ fn pf_dn_conv_state(
 }
 
 /// beta and the decay of each head of v, for each token of the chunk, as `deltanet_gates`.
-fn pf_dn_gates(
+pkg fn pf_dn_gates(
   beta: &mut Tensor<f32, [?, ?], Memory::HBM>,
   decay: &mut Tensor<f32, [?, ?], Memory::HBM>,
   proj: &Tensor<f32, [?, ?], Memory::HBM>,
@@ -353,7 +353,7 @@ fn pf_dn_gated_norm(
 /// of k, and keeps its 32 values of S in registers for the whole chunk: S is read and written once.
 /// For each token and value of v, the operations are those of `deltanet_recur`, in the same order.
 /// o[t][h][vq][m] is the output of value vq * 8 + m.
-fn pf_dn_recur(
+pkg fn pf_dn_recur(
   o: &mut Tensor<f32, [?, ?, ?, ?], Memory::HBM>,
   state: &mut Tensor<f32, [?, ?, ?], Memory::HBM>,
   qn: &Tensor<f32, [?, ?, ?], Memory::HBM>,

@@ -145,8 +145,7 @@ fn deltanet_step_gated(
   assert(proj.len() >= channels && proj.len() >= z_at + v_heads * 128 && proj.len() >= b_at + v_heads && proj.len() >= a_at + v_heads, "deltanet_step: proj is too short for its offsets");
   assert(neg_a.len() >= v_heads && dt_bias.len() >= v_heads && norm.len() >= 128 && y.len() >= v_heads * 128, "deltanet_step: a tensor is too short");
   deltanet_conv(&mut t.q, &mut t.k, &mut t.v, conv_state, proj, conv, k_heads, v_heads);
-  deltanet_gates(&mut t.beta, &mut t.decay, proj, neg_a, dt_bias, b_at, a_at, v_heads);
-  deltanet_recur(&mut t.o, state, &t.q, &t.k, &t.v, &t.beta, &t.decay, v_heads / k_heads, v_heads);
+  deltanet_recur_fused(&mut t.o, state, &t.q, &t.k, &t.v, proj, neg_a, dt_bias, b_at, a_at, v_heads / k_heads, v_heads);
   if use_sigmoid {
     deltanet_gated_norm_sigmoid(y, &t.o, proj, norm, z_at, v_heads, eps);
   } else {
@@ -202,93 +201,72 @@ fn deltanet_conv(
   return;
 }
 
-/// beta = sigmoid(b) and the decay exp(neg_a softplus(a + dt_bias)) of each head of v. softplus(x)
-/// is x above 20, as in torch.
-fn deltanet_gates(
-  beta: &mut Tensor<f32, [?], Memory::HBM>,
-  decay: &mut Tensor<f32, [?], Memory::HBM>,
-  proj: &Tensor<f32, [?], Memory::HBM>,
-  neg_a: &Tensor<f32, [?], Memory::HBM>,
-  dt_bias: &Tensor<f32, [?], Memory::HBM>,
-  b_at: i32,
-  a_at: i32,
-  v_heads: i32
-) -> void {
-  spawn on(Topology::Device) {
-    for blk in 0..1 across blocks {
-      for j in 0..64 across lanes {
-        if j < v_heads {
-          let b = proj[b_at + j];
-          beta[j] = 1.0 / (1.0 + (0.0 - b).fast_exp());
-          let x = proj[a_at + j] + dt_bias[j];
-          let mut sp = x;
-          if x <= 20.0 {
-            sp = simd_log(1.0 + x.fast_exp());
-          }
-          decay[j] = (neg_a[j] * sp).fast_exp();
-        }
-      }
-    }
-  }
-  return;
-}
-
-/// The update of the state and the output q . S, for each head h of v. Block (h, vq) is one SIMD
-/// group for values vq * 32 to vq * 32 + 31 of v. Lane l owns values 4 l to 4 l + 3 of k. For each
-/// value of v, the lanes add up k . S, then each lane updates its 4 values of S and the lanes add up
-/// q . S. Lane m keeps the output of value m.
-fn deltanet_recur(
+/// Fused gate computation (`beta`, `decay`) + coalesced high-occupancy state recurrence.
+/// Launches `v_heads * 8` blocks x 4 warps (= 1,024 warps for 32 heads), with coalesced
+/// stride-32 accesses (`l, l+32, l+64, l+96`) into `state[h][v][k]`.
+fn deltanet_recur_fused(
   o: &mut Tensor<f32, [?, ?], Memory::HBM>,
   state: &mut Tensor<f32, [?, ?, ?], Memory::HBM>,
   qn: &Tensor<f32, [?, ?], Memory::HBM>,
   kn: &Tensor<f32, [?, ?], Memory::HBM>,
   vv: &Tensor<f32, [?, ?], Memory::HBM>,
-  beta: &Tensor<f32, [?], Memory::HBM>,
-  decay: &Tensor<f32, [?], Memory::HBM>,
+  proj: &Tensor<f32, [?], Memory::HBM>,
+  neg_a: &Tensor<f32, [?], Memory::HBM>,
+  dt_bias: &Tensor<f32, [?], Memory::HBM>,
+  b_at: i32,
+  a_at: i32,
   group: i32,
   v_heads: i32
 ) -> void {
   spawn on(Topology::Device) {
     for h in 0..v_heads across blocks {
-      for vq in 0..4 across blocks {
-        for s in 0..1 across subgroups {
+      for vq in 0..8 across blocks {
+        let mut obuf = unsafe { Tensor<f32, [4, 4], Memory::SMEM>::uninit() };
+        for s in 0..4 across subgroups {
           for l in 0..32 across lanes(32) {
             let g = h / group;
-            let d = 4 * l;
-            let q0 = qn[g][d];
-            let q1 = qn[g][d + 1];
-            let q2 = qn[g][d + 2];
-            let q3 = qn[g][d + 3];
-            let k0 = kn[g][d];
-            let k1 = kn[g][d + 1];
-            let k2 = kn[g][d + 2];
-            let k3 = kn[g][d + 3];
-            let b = beta[h];
-            let dec = decay[h];
-            let mut mine : f32 = 0.0;
-            for m in 0..32 {
-              let v = vq * 32 + m;
-              let s0 = state[h][v][d] * dec;
-              let s1 = state[h][v][d + 1] * dec;
-              let s2 = state[h][v][d + 2] * dec;
-              let s3 = state[h][v][d + 3] * dec;
+            let q0 = qn[g][l];
+            let q1 = qn[g][l + 32];
+            let q2 = qn[g][l + 64];
+            let q3 = qn[g][l + 96];
+            let k0 = kn[g][l];
+            let k1 = kn[g][l + 32];
+            let k2 = kn[g][l + 64];
+            let k3 = kn[g][l + 96];
+            let b_raw = proj[b_at + h];
+            let b = 1.0 / (1.0 + (0.0 - b_raw).fast_exp());
+            let x = proj[a_at + h] + dt_bias[h];
+            let mut sp = x;
+            if x <= 20.0 {
+              sp = simd_log(1.0 + x.fast_exp());
+            }
+            let dec = (neg_a[h] * sp).fast_exp();
+            for m in 0..4 {
+              let v = vq * 16 + s * 4 + m;
+              let s0 = state[h][v][l] * dec;
+              let s1 = state[h][v][l + 32] * dec;
+              let s2 = state[h][v][l + 64] * dec;
+              let s3 = state[h][v][l + 96] * dec;
               let kv = simd_sum(s0 * k0 + s1 * k1 + s2 * k2 + s3 * k3);
               let delta = (vv[h][v] - kv) * b;
               let n0 = s0 + k0 * delta;
               let n1 = s1 + k1 * delta;
               let n2 = s2 + k2 * delta;
               let n3 = s3 + k3 * delta;
-              state[h][v][d] = n0;
-              state[h][v][d + 1] = n1;
-              state[h][v][d + 2] = n2;
-              state[h][v][d + 3] = n3;
+              state[h][v][l] = n0;
+              state[h][v][l + 32] = n1;
+              state[h][v][l + 64] = n2;
+              state[h][v][l + 96] = n3;
               let out = simd_sum(n0 * q0 + n1 * q1 + n2 * q2 + n3 * q3);
-              if m == l {
-                mine = out;
+              if l == 0 {
+                obuf[s][m] = out;
               }
             }
-            o[h][vq * 32 + l] = mine;
           }
+          o[h][vq * 16 + s * 4 + 0] = obuf[s][0];
+          o[h][vq * 16 + s * 4 + 1] = obuf[s][1];
+          o[h][vq * 16 + s * 4 + 2] = obuf[s][2];
+          o[h][vq * 16 + s * 4 + 3] = obuf[s][3];
         }
       }
     }

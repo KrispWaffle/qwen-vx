@@ -20,6 +20,18 @@ import core::ptr;
 extern {
   pkg fn strlen(s: *const i8) -> i64;
   pub fn strcmp(a: *const i8, b: *const i8) -> i32;
+  fn madvise(addr: *mut i8, len: usize, advice: i32) -> i32;
+  fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
+  fn vx_pack_pin_cpu_moe_layer(
+    gu_codes: *const u8,
+    gu_scales: *const f16,
+    dn_codes: *const u8,
+    dn_scales: *const f16,
+    num_experts: i32,
+    inter: i32,
+    hidden: i32
+  ) -> *mut i8;
+  fn vx_fadvise_drop(fd: i32, mmap_base: *const i8, ptr: *const i8, len: usize) -> void;
 }
 
 /// The bytes "VXQWEN01" at the start of the file, read as one little-endian i64.
@@ -43,6 +55,9 @@ const U2 : i64 = 5;
 const U6 : i64 = 6;
 /// Signed 64-bit integer tensor in a weight file (PLE hash tables of Qwen4).
 const I64_DTYPE : i64 = 7;
+/// Interleaved Q4_0 blocks (18 bytes per 32 elements: 2-byte f16 scale + 16 packed u4 nibble bytes)
+/// for single-page-fault host-mmap'd PLE n-gram tables.
+const Q4_BLOCK : i64 = 8;
 /// An fp8 matrix has one f32 scale for each block of BLOCK x BLOCK weights.
 const BLOCK : i32 = 128;
 /// A Q4_0 or 6-bit matrix has one f16 scale for each GROUP weights of a row.
@@ -230,7 +245,7 @@ struct PleWeights {
   ngram_ptr : *mut i8,
   ngram_rows : i64,
   ngram_head_dim : i32,
-  ngram_is_fp8 : bool,
+  ngram_dtype : i64,
   ngram_scale : f32,
   key_proj : WeightMatrix,
   value_proj : WeightMatrix,
@@ -240,9 +255,20 @@ struct PleWeights {
   conv : Tensor<f32, [?], Memory::HBM>,
 }
 
-/// One decoder layer of an arch 2 (Qwen4 MoE) model, in GPU memory.
+/// Routed MoE expert matrix kept in host mmap (0 GPU VRAM) for CPU-offloaded layers.
+struct HostExpertMatrix {
+  dtype : i64,
+  bf16_ptr : *const bf16,
+  codes_ptr : *const u8,
+  scales_ptr : *const f32,
+  group_scales_ptr : *const f16,
+}
+
+/// One decoder layer of an arch 2 (Qwen4 MoE) model. When `cpu_moe` is true, routed experts live
+/// in host mmap (`cpu_gate_up`, `cpu_down`) while all other weights stay in GPU memory.
 struct Qwen4Layer {
   full_attention : bool,
+  cpu_moe : bool,
   attn_hc : HyperConnWeights,
   qkv : WeightMatrix,
   q_norm : Tensor<f32, [?], Memory::HBM>,
@@ -261,18 +287,38 @@ struct Qwen4Layer {
   router : Tensor<bf16, [?], Memory::HBM>,
   gate_up : WeightMatrix,
   down : WeightMatrix,
+  cpu_gate_up : HostExpertMatrix,
+  cpu_down : HostExpertMatrix,
+  pinned_experts : *mut i8,
   shared_gate_up : WeightMatrix,
   shared_down : WeightMatrix,
 }
 
-/// All weights of an arch 2 (Qwen4 MoE) model. Keeps the file mmap alive when PLE is present.
+/// All weights of an arch 2 (Qwen4 MoE) model. Keeps the file mmap alive when PLE or CPU MoE
+/// offload is active.
 struct Qwen4Weights {
   config : Config,
   embed : Tensor<bf16, [?], Memory::HBM>,
+  embed_on_host : bool,
+  embed_host_ptr : *const bf16,
   ple : PleWeights,
   layers : Vec<Qwen4Layer>,
   final_hc : HyperConnWeights,
   lm_head : WeightMatrix,
+  mmap_base : *mut i8,
+  mmap_size : i64,
+  mmap_fd : i32,
+}
+
+/// Standalone 1-layer MTP weights for a Qwen4 MoE model (written by `scripts/convert_qwen4_mtp.py`).
+struct Qwen4MtpWeights {
+  present : bool,
+  embed_norm : Tensor<f32, [?], Memory::HBM>,
+  hidden_norm : Tensor<f32, [?], Memory::HBM>,
+  fc_emb : WeightMatrix,
+  fc_hid : WeightMatrix,
+  final_hc : HyperConnWeights,
+  layer : Qwen4Layer,
   mmap_base : *mut i8,
   mmap_size : i64,
   mmap_fd : i32,
@@ -408,12 +454,13 @@ fn load_scales(
 }
 
 /// Like `next_tensor`, but allows > 2^31 values (used for host-mmap'd PLE n-gram tables) and
-/// accepts either `dtype_a` or `dtype_b`, writing the matched dtype into `out_dtype[0]`.
+/// accepts `dtype_a`, `dtype_b`, or `dtype_c`, writing the matched dtype into `out_dtype[0]`.
 fn next_tensor_host_2d(
   r: &mut Reader,
   kind: *const i8,
   dtype_a: i64,
   dtype_b: i64,
+  dtype_c: i64,
   rows: i64,
   cols: i64,
   out_dtype: &mut Tensor<i64, [?]>
@@ -427,21 +474,25 @@ fn next_tensor_host_2d(
   let tail : *mut i8 = offset_mut(name, length - kind_length);
   assert(unsafe { strcmp(tail, kind) } == 0, "a tensor of the weight file is not the one the config needs next");
   let dt = word(r, entry + 8);
-  assert(dt == dtype_a || dt == dtype_b, "a host tensor has an unexpected dtype");
-  let bits : i64 = if dt == F8E4M3 {
-    8
-  } else if dt == BF16 {
-    16
-  } else {
-    64
-  };
+  assert(dt == dtype_a || dt == dtype_b || dt == dtype_c, "a host tensor has an unexpected dtype");
   assert(word(r, entry + 9) == 2, "a host 2D tensor has the wrong rank");
   assert(word(r, entry + 10) == rows, "a host 2D tensor has the wrong number of rows");
   assert(word(r, entry + 11) == cols, "a host 2D tensor has the wrong number of columns");
   let count = rows * cols;
   let offset = word(r, entry + 14);
   let bytes = word(r, entry + 15);
-  assert(bytes * 8 == count * bits && offset >= 0 && offset + bytes <= r.size, "a host tensor is outside the file");
+  if dt == Q4_BLOCK {
+    assert(cols % 32 == 0 && bytes == (count / 32) * 18 && offset >= 0 && offset + bytes <= r.size, "a Q4_BLOCK host tensor is invalid");
+  } else {
+    let bits : i64 = if dt == F8E4M3 {
+      8
+    } else if dt == BF16 {
+      16
+    } else {
+      64
+    };
+    assert(bytes * 8 == count * bits && offset >= 0 && offset + bytes <= r.size, "a host tensor is outside the file");
+  }
   out_dtype[0] = dt;
   r.next = r.next + 1;
   return offset;
@@ -489,6 +540,66 @@ fn expert_matrix_dtype(weight_format: i32) -> i64 {
     return F8E4M3;
   }
   return matrix_dtype(weight_format, false);
+}
+
+/// An unused host-mmap expert matrix.
+fn empty_host_expert_matrix() -> HostExpertMatrix {
+  return HostExpertMatrix {
+    dtype: BF16,
+    bf16_ptr: unsafe { 0 as *const bf16 },
+    codes_ptr: unsafe { 0 as *const u8 },
+    scales_ptr: unsafe { 0 as *const f32 },
+    group_scales_ptr: unsafe { 0 as *const f16 },
+  };
+}
+
+/// Validates and records raw host mmap pointers for a stacked MoE expert weight matrix without
+/// transferring any bytes to GPU VRAM.
+fn load_host_expert_matrix(
+  r: &mut Reader,
+  dtype: i64,
+  kind: *const i8,
+  scale_kind: *const i8,
+  rows: i32,
+  cols: i32,
+  scale_rows: i32
+) -> HostExpertMatrix {
+  if dtype == U4 {
+    assert(cols % GROUP == 0, "a Q4_0 matrix must have a whole number of groups in each row");
+    let codes_off = next_tensor(r, kind, U4, 4, rows, cols);
+    let scales_off = next_tensor(r, scale_kind, F16, 16, rows, cols / GROUP);
+    let cp : *mut u8 = offset_mut(r.base, codes_off);
+    let sp : *mut f16 = offset_mut(r.base, scales_off);
+    return HostExpertMatrix {
+      dtype: U4,
+      bf16_ptr: unsafe { 0 as *const bf16 },
+      codes_ptr: cp as *const u8,
+      scales_ptr: unsafe { 0 as *const f32 },
+      group_scales_ptr: sp as *const f16,
+    };
+  }
+  if dtype == F8E4M3 {
+    let codes_off = next_tensor(r, kind, F8E4M3, 8, rows, cols);
+    let scales_off = next_tensor(r, scale_kind, F32, 32, scale_rows, (cols + BLOCK - 1) / BLOCK);
+    let cp : *mut u8 = offset_mut(r.base, codes_off);
+    let sp : *mut f32 = offset_mut(r.base, scales_off);
+    return HostExpertMatrix {
+      dtype: F8E4M3,
+      bf16_ptr: unsafe { 0 as *const bf16 },
+      codes_ptr: cp as *const u8,
+      scales_ptr: sp as *const f32,
+      group_scales_ptr: unsafe { 0 as *const f16 },
+    };
+  }
+  let off = next_tensor(r, kind, BF16, 16, rows, cols);
+  let bp : *mut bf16 = offset_mut(r.base, off);
+  return HostExpertMatrix {
+    dtype: BF16,
+    bf16_ptr: bp as *const bf16,
+    codes_ptr: unsafe { 0 as *const u8 },
+    scales_ptr: unsafe { 0 as *const f32 },
+    group_scales_ptr: unsafe { 0 as *const f16 },
+  };
 }
 
 /// Loads a stacked MoE expert weight matrix with explicit per-expert FP8 scale row count.
@@ -752,7 +863,7 @@ fn empty_ple() -> PleWeights {
     ngram_ptr: unsafe { 0 as *mut i8 },
     ngram_rows: 0,
     ngram_head_dim: 0,
-    ngram_is_fp8: false,
+    ngram_dtype: BF16,
     ngram_scale: 1.0,
     key_proj: empty_matrix(),
     value_proj: empty_matrix(),
@@ -801,9 +912,20 @@ fn load_ple(r: &mut Reader, config: &Config, dtype: i64) -> PleWeights {
   let head_vocab_sizes = load_i64_host(r, ".ple.head_vocab_sizes", ple_heads);
   let mut dt_box = Tensor<i64>([1]);
   let rows = config.ple_vocab_size as i64;
-  let ngram_off = next_tensor_host_2d(r, ".ple.ngram", F8E4M3, BF16, rows, ple_hd as i64, &mut dt_box);
+  let ngram_off = next_tensor_host_2d(r, ".ple.ngram", F8E4M3, BF16, Q4_BLOCK, rows, ple_hd as i64, &mut dt_box);
   let ngram_ptr : *mut i8 = offset_mut(r.base, ngram_off);
-  let ngram_is_fp8 = dt_box[0] == F8E4M3;
+  let ngram_dtype = dt_box[0];
+  // Advise MADV_RANDOM (1) on the multi-GB PLE n-gram table so OS readahead does not pull
+  // 128 KB per random lookup and evict hot CPU-offloaded MoE weights from page cache.
+  let row_bytes : i64 = if ngram_dtype == Q4_BLOCK {
+    ((ple_hd as i64) / 32) * 18
+  } else if ngram_dtype == F8E4M3 {
+    ple_hd as i64
+  } else {
+    (ple_hd as i64) * 2
+  };
+  let ngram_bytes = rows * row_bytes;
+  unsafe { let _ = madvise(ngram_ptr, ngram_bytes as usize, 1); }
   let ngram_scale = load_f32_scalar_host(r, ".ple.ngram.scale");
   let key_proj = load_matrix(r, dtype, ".ple.key_proj", ".ple.key_proj.scale", hc_dim, ple_embed);
   let value_proj = load_matrix(r, dtype, ".ple.value_proj", ".ple.value_proj.scale", hidden, ple_embed);
@@ -819,7 +941,7 @@ fn load_ple(r: &mut Reader, config: &Config, dtype: i64) -> PleWeights {
     ngram_ptr: ngram_ptr,
     ngram_rows: rows,
     ngram_head_dim: ple_hd,
-    ngram_is_fp8: ngram_is_fp8,
+    ngram_dtype: ngram_dtype,
     ngram_scale: ngram_scale,
     key_proj: key_proj,
     value_proj: value_proj,
@@ -835,7 +957,8 @@ fn load_qwen4_layer(
   config: &Config,
   dtype: i64,
   exp_dtype: i64,
-  full: bool
+  full: bool,
+  cpu_moe: bool
 ) -> Qwen4Layer {
   let hidden = config.hidden_size;
   let hc = config.hc_count;
@@ -905,12 +1028,62 @@ fn load_qwen4_layer(
   let router = load_next(r, ".router", experts + 1, hidden);
   let gu_srows = experts * 2 * ((moe_inter + BLOCK - 1) / BLOCK);
   let dn_srows = experts * ((hidden + BLOCK - 1) / BLOCK);
-  let gate_up = load_expert_matrix(r, exp_dtype, ".experts_gate_up", ".experts_gate_up.scale", experts * 2 * moe_inter, hidden, gu_srows);
-  let down = load_expert_matrix(r, exp_dtype, ".experts_down", ".experts_down.scale", experts * hidden, moe_inter, dn_srows);
+  let gate_up = if cpu_moe {
+    empty_matrix()
+  } else {
+    load_expert_matrix(r, exp_dtype, ".experts_gate_up", ".experts_gate_up.scale", experts * 2 * moe_inter, hidden, gu_srows)
+  };
+  let cpu_gate_up = if cpu_moe {
+    load_host_expert_matrix(r, exp_dtype, ".experts_gate_up", ".experts_gate_up.scale", experts * 2 * moe_inter, hidden, gu_srows)
+  } else {
+    empty_host_expert_matrix()
+  };
+  let down = if cpu_moe {
+    empty_matrix()
+  } else {
+    load_expert_matrix(r, exp_dtype, ".experts_down", ".experts_down.scale", experts * hidden, moe_inter, dn_srows)
+  };
+  let cpu_down = if cpu_moe {
+    load_host_expert_matrix(r, exp_dtype, ".experts_down", ".experts_down.scale", experts * hidden, moe_inter, dn_srows)
+  } else {
+    empty_host_expert_matrix()
+  };
+  let pinned_experts : *mut i8 = if cpu_moe && exp_dtype == U4 && hidden % 32 == 0 && moe_inter % 32 == 0 {
+    let p_buf = unsafe {
+      vx_pack_pin_cpu_moe_layer(
+        cpu_gate_up.codes_ptr,
+        cpu_gate_up.group_scales_ptr,
+        cpu_down.codes_ptr,
+        cpu_down.group_scales_ptr,
+        experts,
+        moe_inter,
+        hidden
+      )
+    };
+    if !is_null_mut(p_buf) {
+      let e64 = i64::from(experts);
+      let i64v = i64::from(moe_inter);
+      let h64 = i64::from(hidden);
+      let p_guc : *const i8 = cpu_gate_up.codes_ptr;
+      let p_gus : *const i8 = cpu_gate_up.group_scales_ptr;
+      let p_dnc : *const i8 = cpu_down.codes_ptr;
+      let p_dns : *const i8 = cpu_down.group_scales_ptr;
+      unsafe {
+        vx_fadvise_drop(r.fd, r.base as *const i8, p_guc, (e64 * 2 * i64v * (h64 / 2)) as usize);
+        vx_fadvise_drop(r.fd, r.base as *const i8, p_gus, (e64 * 2 * i64v * (h64 / 32) * 2) as usize);
+        vx_fadvise_drop(r.fd, r.base as *const i8, p_dnc, (e64 * h64 * (i64v / 2)) as usize);
+        vx_fadvise_drop(r.fd, r.base as *const i8, p_dns, (e64 * h64 * (i64v / 32) * 2) as usize);
+      }
+    }
+    p_buf
+  } else {
+    unsafe { 0 as *mut i8 }
+  };
   let shared_gate_up = load_matrix(r, dtype, ".shared_gate_up", ".shared_gate_up.scale", 2 * shared, hidden);
   let shared_down = load_matrix(r, dtype, ".shared_down", ".shared_down.scale", hidden, shared);
   return Qwen4Layer {
     full_attention: full,
+    cpu_moe: cpu_moe,
     attn_hc: attn_hc,
     qkv: qkv,
     q_norm: q_norm,
@@ -929,49 +1102,186 @@ fn load_qwen4_layer(
     router: router,
     gate_up: gate_up,
     down: down,
+    cpu_gate_up: cpu_gate_up,
+    cpu_down: cpu_down,
+    pinned_experts: pinned_experts,
     shared_gate_up: shared_gate_up,
     shared_down: shared_down,
   };
 }
 
-/// Loads the weight file at `path`, of an arch 2 (Qwen4 MoE) model, into GPU memory.
-/// Keeps the file mmap open when a PLE n-gram table is present so PLE reads directly from host mmap.
+/// Loads the weight file at `path`, of an arch 2 (Qwen4 MoE) model, keeping all layers on GPU.
 pub fn load_qwen4_weights(path: *const i8) -> Qwen4Weights {
+  return load_qwen4_weights_offload(path, 0);
+}
+
+/// Loads the weight file at `path`, of an arch 2 (Qwen4 MoE) model. The first `cpu_moe_layers`
+/// layers keep their routed MoE experts (and `embed` when `cpu_moe_layers > 0`) in host mmap
+/// instead of GPU VRAM.
+pub fn load_qwen4_weights_offload(path: *const i8, cpu_moe_layers: i32) -> Qwen4Weights {
   let mut r = open_weight_file(path);
   let config = read_config(&r);
   assert(config.arch == ARCH_QWEN4, "this weight file is not of a Qwen4 MoE model");
   assert(config.full_attention_interval > 0 && config.num_experts > 0 && config.shared_expert_inter > 0, "a Qwen4 MoE model has full attention layers, experts and a shared expert");
   assert(config.hc_count > 0 && config.hc_lowrank > 0, "a Qwen4 MoE model has hyper-connections");
   assert(!config.tied_embeddings, "a Qwen4 MoE weight file has its own lm_head");
+  assert(cpu_moe_layers >= 0 && cpu_moe_layers <= config.num_layers, "--cpu-moe must be between 0 and num_layers");
   let hidden = config.hidden_size;
   let hc_dim = config.hc_count * hidden;
   let dtype = matrix_dtype(config.weight_format, false);
   let exp_dtype = expert_matrix_dtype(config.weight_format);
-  let embed = load_next(&mut r, "embed", config.vocab_size, hidden);
+  let embed_on_host = cpu_moe_layers > 0;
+  let mut embed_host_ptr : *const bf16 = unsafe { 0 as *const bf16 };
+  let embed = if embed_on_host {
+    let off = next_tensor(&mut r, "embed", BF16, 16, config.vocab_size, hidden);
+    let ep : *mut bf16 = offset_mut(r.base, off);
+    embed_host_ptr = ep as *const bf16;
+    zeros(8)
+  } else {
+    load_next(&mut r, "embed", config.vocab_size, hidden)
+  };
   let mut ple = empty_ple();
   let mut layers = Vec<Qwen4Layer>::new();
+  let mut gpu_tail_off : i64 = -1;
   for l in 0..config.num_layers {
     if config.ple_layer_idx == l {
       ple = load_ple(&mut r, &config, dtype);
     }
-    layers.push(load_qwen4_layer(&mut r, &config, dtype, exp_dtype, (l + 1) % config.full_attention_interval == 0));
+    if cpu_moe_layers > 0 && l == cpu_moe_layers && r.next < r.count {
+      let entry = r.table / 8 + r.next * ENTRY_WORDS;
+      gpu_tail_off = word(&r, entry + 14);
+    }
+    let full = (l + 1) % config.full_attention_interval == 0;
+    let cpu_moe = l < cpu_moe_layers;
+    layers.push(load_qwen4_layer(&mut r, &config, dtype, exp_dtype, full, cpu_moe));
   }
   let final_hc = load_hyper_conn(&mut r, dtype, "final_hc_norm", "final_hc_down", "final_hc_down.scale", "final_hc_up", "final_hc_up.scale", "", config.hc_count, config.hc_lowrank, hc_dim, false);
   let lm_head = load_matrix(&mut r, matrix_dtype(config.weight_format, true), "lm_head", "lm_head.scale", config.vocab_size, hidden);
   assert(r.next == r.count, "the weight file has more tensors than the config needs");
+  // Drop the GPU-only tail layers (already copied to VRAM) from Linux page cache so host-resident
+  // weights (embed + PLE n-gram table + CPU MoE layers) stay hot in RAM without eviction.
+  if gpu_tail_off >= 0 && r.size > gpu_tail_off {
+    unsafe {
+      let _ = posix_fadvise(r.fd, gpu_tail_off, r.size - gpu_tail_off, 4);
+    }
+  }
   let mmap_base = r.base;
   let mmap_size = r.size;
   let mmap_fd = r.fd;
-  if !ple.present {
+  if !ple.present && cpu_moe_layers == 0 {
     close_weight_file(&r);
   }
   return Qwen4Weights {
     config: config,
     embed: embed,
+    embed_on_host: embed_on_host,
+    embed_host_ptr: embed_host_ptr,
     ple: ple,
     layers: layers,
     final_hc: final_hc,
     lm_head: lm_head,
+    mmap_base: mmap_base,
+    mmap_size: mmap_size,
+    mmap_fd: mmap_fd,
+  };
+}
+
+/// An empty Qwen4 MTP weights handle for runs without `--mtp-weights`.
+pub fn empty_qwen4_mtp_weights() -> Qwen4MtpWeights {
+  let empty_hc = HyperConnWeights {
+    norm: zero_scales(8),
+    down: empty_matrix(),
+    up: empty_matrix(),
+    inject: zeros(8),
+  };
+  let empty_layer = Qwen4Layer {
+    full_attention: true,
+    cpu_moe: false,
+    attn_hc: empty_hc,
+    qkv: empty_matrix(),
+    q_norm: zero_scales(8),
+    k_norm: zero_scales(8),
+    attn_out: empty_matrix(),
+    idx_qk: empty_matrix(),
+    idx_q_norm: zero_scales(8),
+    idx_k_norm: zero_scales(8),
+    linear_in: empty_matrix(),
+    conv: zero_scales(8),
+    neg_a: zero_scales(8),
+    dt_bias: zero_scales(8),
+    linear_norm: zero_scales(8),
+    linear_out: empty_matrix(),
+    mlp_hc: HyperConnWeights {
+      norm: zero_scales(8),
+      down: empty_matrix(),
+      up: empty_matrix(),
+      inject: zeros(8),
+    },
+    router: zeros(8),
+    gate_up: empty_matrix(),
+    down: empty_matrix(),
+    cpu_gate_up: empty_host_expert_matrix(),
+    cpu_down: empty_host_expert_matrix(),
+    pinned_experts: unsafe { 0 as *mut i8 },
+    shared_gate_up: empty_matrix(),
+    shared_down: empty_matrix(),
+  };
+  return Qwen4MtpWeights {
+    present: false,
+    embed_norm: zero_scales(8),
+    hidden_norm: zero_scales(8),
+    fc_emb: empty_matrix(),
+    fc_hid: empty_matrix(),
+    final_hc: HyperConnWeights {
+      norm: zero_scales(8),
+      down: empty_matrix(),
+      up: empty_matrix(),
+      inject: zeros(8),
+    },
+    layer: empty_layer,
+    mmap_base: unsafe { 0 as *mut i8 },
+    mmap_size: 0,
+    mmap_fd: -1,
+  };
+}
+
+/// Loads standalone Qwen4 MTP weights (written by `scripts/convert_qwen4_mtp.py`). When `cpu_moe`
+/// is true, the MTP layer's 256 routed experts stay in host mmap (0 GPU VRAM).
+pub fn load_qwen4_mtp_weights(path: *const i8, main_cfg: &Config, cpu_moe: bool) -> Qwen4MtpWeights {
+  let mut r = open_weight_file(path);
+  let config = read_config(&r);
+  assert(config.arch == ARCH_QWEN4 && config.mtp_layers == 1, "this weight file is not a Qwen4 MTP file");
+  assert(config.hidden_size == main_cfg.hidden_size && config.hc_count == main_cfg.hc_count && config.hc_lowrank == main_cfg.hc_lowrank, "MTP hidden/HC dimensions do not match main model");
+  assert(config.num_q_heads == main_cfg.num_q_heads && config.num_kv_heads == main_cfg.num_kv_heads && config.head_dim == main_cfg.head_dim, "MTP attention dimensions do not match main model");
+  assert(config.num_experts == main_cfg.num_experts && config.experts_per_token == main_cfg.experts_per_token && config.moe_intermediate_size == main_cfg.moe_intermediate_size && config.shared_expert_inter == main_cfg.shared_expert_inter, "MTP MoE dimensions do not match main model");
+
+  let hidden = config.hidden_size;
+  let hc_dim = config.hc_count * hidden;
+  let dtype = matrix_dtype(config.weight_format, false);
+  let exp_dtype = expert_matrix_dtype(config.weight_format);
+
+  let embed_norm = load_scales(&mut r, "mtp.embed_norm", hidden, 0);
+  let hidden_norm = load_scales(&mut r, "mtp.hidden_norm", hc_dim, 0);
+  let fc_emb = load_matrix(&mut r, dtype, "mtp.fc_emb", "mtp.fc_emb.scale", hidden, hidden);
+  let fc_hid = load_matrix(&mut r, dtype, "mtp.fc_hid", "mtp.fc_hid.scale", hidden, hidden);
+  let final_hc = load_hyper_conn(&mut r, dtype, "mtp.final_hc_norm", "mtp.final_hc_down", "mtp.final_hc_down.scale", "mtp.final_hc_up", "mtp.final_hc_up.scale", "", config.hc_count, config.hc_lowrank, hc_dim, false);
+  let layer = load_qwen4_layer(&mut r, &config, dtype, exp_dtype, true, cpu_moe);
+  assert(r.next == r.count, "the MTP weight file has more tensors than expected");
+
+  let mmap_base = r.base;
+  let mmap_size = r.size;
+  let mmap_fd = r.fd;
+  if !cpu_moe {
+    close_weight_file(&r);
+  }
+  return Qwen4MtpWeights {
+    present: true,
+    embed_norm: embed_norm,
+    hidden_norm: hidden_norm,
+    fc_emb: fc_emb,
+    fc_hid: fc_hid,
+    final_hc: final_hc,
+    layer: layer,
     mmap_base: mmap_base,
     mmap_size: mmap_size,
     mmap_fd: mmap_fd,

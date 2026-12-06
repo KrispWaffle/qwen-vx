@@ -113,7 +113,11 @@ pub fn matvec(y : &mut Tensor<f32, [?], Memory::HBM>, m : &WeightMatrix, x : &Te
   if m.dtype == U6 {
     matvec_q6(y, &m.codes, &m.high, &m.group_scales, x, rows, cols);
   } else if m.dtype == U4 {
-    nn_matvec_q4(y, &m.codes, &m.group_scales, x, rows, cols);
+    if rows % 8 == 0 {
+      matvec_q4_fast(y, &m.codes, &m.group_scales, x, rows, cols);
+    } else {
+      nn_matvec_q4(y, &m.codes, &m.group_scales, x, rows, cols);
+    }
   } else if m.dtype == F8E4M3 {
     nn_matvec_fp8(y, &m.codes, &m.scales, x, rows, cols);
   } else {

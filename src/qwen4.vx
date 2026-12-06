@@ -5,17 +5,19 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 //===----------------------------------------------------------------------===//
-// One token of a Qwen4 MoE decoder (arch 2, weight file v3) on the GPU:
+// One token of a Qwen4 / Qwen3.8-Flash-Next decoder (arch 2, weight file v3) on the GPU:
 // - Hyper-Connections (hc_count residual streams with low-rank gated mixing and per-stream inject)
-// - PLE / Engram n-gram embedding (host-mmap'd 20.48 GB table, signed-sqrt gate, dilated conv1d)
+// - PLE / Engram n-gram embedding (host-mmap'd table, signed-sqrt gate, dilated conv1d)
 // - Gated DeltaNet layers with sigmoid output gate
 // - Full attention layers with QSA 4-token block compression indexer + sparse gated attention
-// - Sparse MoE routed experts (BF16 or FP8 block-quantized) + BF16 shared expert
+// - Sparse MoE routed experts + shared expert (BF16, FP8, or Q4_0)
 import core::convert;
 import core::num;
 import core::ptr;
+import std::libc;
 import std::nn;
 import std::vec;
+import qwen::cpu_moe;
 import qwen::deltanet;
 import qwen::gated_attention;
 import qwen::model;
@@ -23,13 +25,98 @@ import qwen::products;
 import qwen::simd;
 import qwen::weights;
 
+extern {
+  fn madvise(addr: *mut i8, len: usize, advice: i32) -> i32;
+  fn getenv(name: *const i8) -> *const i8;
+  fn atoi(s: *const i8) -> i32;
+  fn cudaHostAlloc(pHost: *mut *mut i8, size: usize, flags: u32) -> i32;
+  fn cudaMemcpyAsync(
+    dst: *mut f32 in Memory::HBM,
+    src: *const f32,
+    count: usize,
+    kind: i32,
+    stream: *mut i8
+  ) -> i32;
+  fn cudaStreamCreateWithFlags(pStream: *mut *mut i8, flags: u32) -> i32;
+  fn cudaStreamBeginCapture(stream: *mut i8, mode: i32) -> i32;
+  fn cudaStreamEndCapture(stream: *mut i8, pGraph: *mut *mut i8) -> i32;
+  fn cudaGraphInstantiateWithFlags(pGraphExec: *mut *mut i8, graph: *mut i8, flags: u64) -> i32;
+  fn cudaGraphLaunch(graphExec: *mut i8, stream: *mut i8) -> i32;
+  fn cudaGraphDestroy(graph: *mut i8) -> i32;
+  fn vx_cuda_set_stream(stream: *mut i8) -> void;
+  fn vx_cuda_get_stream() -> *mut i8;
+  fn vx_plugin_transfer_device_to_host(
+    device_ptr: *mut f32 in Memory::HBM,
+    host_ptr: *mut f32,
+    bytes: usize,
+    topology_id: u32
+  ) -> i32;
+  fn vx_q4kv_norm_rope_store(
+    q_out: *mut f32 in Memory::HBM,
+    k_codes: *mut u32 in Memory::HBM,
+    k_scales: *mut f16 in Memory::HBM,
+    v_codes: *mut u32 in Memory::HBM,
+    v_scales: *mut f16 in Memory::HBM,
+    qkvg: *const f32 in Memory::HBM,
+    q_norm: *const f32 in Memory::HBM,
+    k_norm: *const f32 in Memory::HBM,
+    cos_tab: *const f32 in Memory::HBM,
+    sin_tab: *const f32 in Memory::HBM,
+    pos_buf: *const i32 in Memory::HBM,
+    use_pos_buf: i32,
+    start: i32,
+    n: i32,
+    q_heads: i32,
+    kv_heads: i32,
+    rot: i32,
+    cos_stride: i32,
+    qkvg_stride: i32,
+    eps: f32,
+    stream: *mut i8
+  ) -> void;
+  fn vx_q4kv_decode_attn(
+    y: *mut f32 in Memory::HBM,
+    part: *mut f32 in Memory::HBM,
+    q: *const f32 in Memory::HBM,
+    k_codes: *const u32 in Memory::HBM,
+    k_scales: *const f16 in Memory::HBM,
+    v_codes: *const u32 in Memory::HBM,
+    v_scales: *const f16 in Memory::HBM,
+    qkvg: *const f32 in Memory::HBM,
+    pos_buf: *const i32 in Memory::HBM,
+    indices: *const i32 in Memory::HBM,
+    mode: i32,
+    pos_or_nsel: i32,
+    q_heads: i32,
+    kv_heads: i32,
+    scale: f32,
+    stream: *mut i8
+  ) -> void;
+  fn vx_q4_moe_stream_one_tok(
+    block_out: *mut f32 in Memory::HBM,
+    x: *const f32 in Memory::HBM,
+    pinned_base: *const u8,
+    packed_host: *const f32,
+    e_start: i32,
+    e_end: i32,
+    k_exp: i32,
+    inter: i32,
+    hidden: i32,
+    stream: *mut i8
+  ) -> void;
+}
+
 /// State of one Qwen4 layer. Linear attention layers use `conv` and `s`; full attention layers use
-/// `k`, `v`, `idx_tail`, and `idx_pooled_k`.
+/// `k`/`v` (f16) or `k_q4_*`/`v_q4_*` (4-bit Q4_0 KV cache), plus `idx_tail` and `idx_pooled_k`.
 struct Qwen4LayerState {
   conv : Tensor<f32, [?, ?, ?], Memory::HBM>,
   s : Tensor<f32, [?, ?, ?], Memory::HBM>,
   k : Tensor<f16, [?, ?, ?], Memory::HBM>,
   v : Tensor<f16, [?, ?, ?], Memory::HBM>,
+  k_q4_codes : Tensor<u32, [?, ?, ?], Memory::HBM>,
+  k_q4_scales : Tensor<f16, [?, ?, ?], Memory::HBM>,
+  v_q4_codes : Tensor<u32, [?, ?, ?], Memory::HBM>,
+  v_q4_scales : Tensor<f16, [?, ?, ?], Memory::HBM>,
   idx_tail : Tensor<f32, [?, ?], Memory::HBM>,
   idx_pooled_k : Tensor<f32, [?, ?], Memory::HBM>,
 }
@@ -37,6 +124,7 @@ struct Qwen4LayerState {
 /// Reusable GPU and host buffers for Qwen4 inference up to `max_seq` tokens.
 struct Qwen4State {
   max_seq : i32,
+  kv_q4 : bool,
   tok_gpu : Tensor<i32, [?], Memory::HBM>,
   res_hc : Tensor<f32, [?], Memory::HBM>,
   hc_xn : Tensor<f32, [?], Memory::HBM>,
@@ -51,7 +139,6 @@ struct Qwen4State {
   q : Tensor<f32, [?, ?], Memory::HBM>,
   parts : Tensor<f32, [?, ?, ?], Memory::HBM>,
   dn : DeltaNetScratch,
-  // QSA indexer scratch buffers.
   idx_qk : Tensor<f32, [?], Memory::HBM>,
   idx_q : Tensor<f32, [?, ?], Memory::HBM>,
   idx_scores : Tensor<f32, [?, ?], Memory::HBM>,
@@ -59,8 +146,8 @@ struct Qwen4State {
   idx_lengths : Tensor<i32, [?], Memory::HBM>,
   idx_top_groups : Tensor<i32, [?, ?], Memory::HBM>,
   idx_tokens : Tensor<i32, [?], Memory::HBM>,
-  // PLE scratch and persistent state.
   ple_ctx : Vec<i64>,
+  ple_rows : Vec<i64>,
   e4m3_lut : Vec<f32>,
   ple_emb : Tensor<f32, [?], Memory::HBM>,
   ple_k : Tensor<f32, [?], Memory::HBM>,
@@ -70,18 +157,86 @@ struct Qwen4State {
   ple_gated : Tensor<f32, [?], Memory::HBM>,
   ple_conv_in : Tensor<f32, [?], Memory::HBM>,
   ple_conv_state : Tensor<f32, [?, ?], Memory::HBM>,
-  // MoE + shared expert scratch.
   experts : Experts,
   shared_id : Tensor<i32, [?], Memory::HBM>,
   shared_weight : Tensor<f32, [?], Memory::HBM>,
   shared_mlp : Tensor<f32, [?, ?], Memory::HBM>,
+  pack_d2h : Tensor<f32, [?], Memory::HBM>,
+  routed_gpu : Tensor<f32, [?], Memory::HBM>,
+  packed_host : *mut f32,
+  routed_host : *mut f32,
+  embed_host : *mut f32,
+  ple_host : *mut f32,
+  pos_gpu : Tensor<i32, [?], Memory::HBM>,
+  graph_stream : *mut i8,
+  graph_enabled : bool,
+  graph_state : i32,
+  suffix_exec : *mut i8,
+  pre_execs : Vec<*mut i8>,
+  shared_execs : Vec<*mut i8>,
   logits : Tensor<f32, [?], Memory::HBM>,
   cos : Tensor<f32, [?, ?], Memory::HBM>,
   sin : Tensor<f32, [?, ?], Memory::HBM>,
   layers : Vec<Qwen4LayerState>,
 }
 
-fn q4_zeros_1d(n: i32) -> Tensor<f32, [?], Memory::HBM> {
+fn env_is_set(name: *const i8) -> bool {
+  let v = unsafe { getenv(name) };
+  return !is_null(v);
+}
+
+fn create_graph_stream() -> *mut i8 {
+  let holder : *mut *mut i8 = unsafe { malloc(8usize) };
+  let z : *mut i8 = null_mut<i8>();
+  unsafe { holder[0] = z; }
+  let rc = unsafe { cudaStreamCreateWithFlags(holder, 0u32) };
+  let stream : *mut i8 = if rc == 0 {
+    unsafe { holder[0] }
+  } else {
+    z
+  };
+  let p_free : *mut i8 = holder;
+  unsafe { free(p_free); }
+  return stream;
+}
+
+pkg fn end_capture_and_instantiate(stream: *mut i8) -> *mut i8 {
+  let g_holder : *mut *mut i8 = unsafe { malloc(8usize) };
+  let e_holder : *mut *mut i8 = unsafe { malloc(8usize) };
+  let z : *mut i8 = null_mut<i8>();
+  unsafe { g_holder[0] = z; e_holder[0] = z; }
+  let rc1 = unsafe { cudaStreamEndCapture(stream, g_holder) };
+  let g : *mut i8 = unsafe { g_holder[0] };
+  let mut exec : *mut i8 = z;
+  if rc1 == 0 && !is_null_mut(g) {
+    let rc2 = unsafe { cudaGraphInstantiateWithFlags(e_holder, g, 0u64) };
+    if rc2 == 0 {
+      exec = unsafe { e_holder[0] };
+    }
+    let _d = unsafe { cudaGraphDestroy(g) };
+  }
+  let f1 : *mut i8 = g_holder;
+  let f2 : *mut i8 = e_holder;
+  unsafe { free(f1); free(f2); }
+  return exec;
+}
+
+pkg fn alloc_pinned_f32(n: i32) -> *mut f32 {
+  let bytes = (i64::from(n) * 4) as usize;
+  let holder : *mut *mut i8 = unsafe { malloc(8usize) };
+  let rc = unsafe { cudaHostAlloc(holder, bytes, 0u32) };
+  let p_raw : *mut i8 = if rc == 0 {
+    unsafe { holder[0] }
+  } else {
+    unsafe { malloc(bytes) }
+  };
+  let p_free : *mut i8 = holder;
+  unsafe { free(p_free); }
+  let out_p : *mut f32 = p_raw;
+  return out_p;
+}
+
+pkg fn q4_zeros_1d(n: i32) -> Tensor<f32, [?], Memory::HBM> {
   let mut x = Tensor<f32>([n]);
   for i in 0..n {
     x[i] = 0.0;
@@ -89,7 +244,7 @@ fn q4_zeros_1d(n: i32) -> Tensor<f32, [?], Memory::HBM> {
   return transfer(x, Memory::HBM);
 }
 
-fn q4_zeros_2d(a: i32, b: i32) -> Tensor<f32, [?, ?], Memory::HBM> {
+pkg fn q4_zeros_2d(a: i32, b: i32) -> Tensor<f32, [?, ?], Memory::HBM> {
   let mut x = Tensor<f32>([a, b]);
   for i in 0..a {
     for j in 0..b {
@@ -122,6 +277,10 @@ fn make_e4m3_lut() -> Vec<f32> {
 
 /// Allocates all GPU and host state for Qwen4 inference up to `max_seq` positions.
 pub fn new_qwen4_state(c: &Config, max_seq: i32) -> Qwen4State {
+  return new_qwen4_state_kv(c, max_seq, false);
+}
+
+pub fn new_qwen4_state_kv(c: &Config, max_seq: i32, kv_q4: bool) -> Qwen4State {
   assert(c.arch == ARCH_QWEN4, "new_qwen4_state: the model is not a Qwen4 model");
   assert(max_seq > 0 && max_seq <= c.max_positions, "max_seq must be between 1 and max_positions");
   assert(c.head_dim == 256 && c.rotary_dim % 2 == 0 && c.rotary_dim <= 256, "full attention needs head_dim 256");
@@ -130,11 +289,16 @@ pub fn new_qwen4_state(c: &Config, max_seq: i32) -> Qwen4State {
   assert(c.indexer_compress_ratio > 0 && c.indexer_budget % c.indexer_compress_ratio == 0, "indexer_budget must be a multiple of compress_ratio");
 
   let half = c.rotary_dim / 2;
+  let mut inv_freq = Vec<f64>::new();
+  for i in 0..half {
+    inv_freq.push(1.0 / f64::powf(c.rope_theta, f64::from(2 * i) / f64::from(c.rotary_dim)));
+  }
   let mut hcos = Tensor<f32>([max_seq, half]);
   let mut hsin = Tensor<f32>([max_seq, half]);
   for p in 0..max_seq {
+    let pf = f64::from(p);
     for i in 0..half {
-      let angle = f64::from(p) / f64::powf(c.rope_theta, f64::from(2 * i) / f64::from(c.rotary_dim));
+      let angle = pf * inv_freq.get(i);
       hcos[p][i] = f64::cos(angle) as f32;
       hsin[p][i] = f64::sin(angle) as f32;
     }
@@ -145,11 +309,22 @@ pub fn new_qwen4_state(c: &Config, max_seq: i32) -> Qwen4State {
   let mut layers = Vec<Qwen4LayerState>::new();
   for l in 0..c.num_layers {
     if (l + 1) % c.full_attention_interval == 0 {
+      let f16_r = if kv_q4 { 1 } else { rows };
+      let f16_h = if kv_q4 { 1 } else { c.num_kv_heads };
+      let f16_d = if kv_q4 { 1 } else { 256 };
+      let q4_r = if kv_q4 { rows } else { 1 };
+      let q4_h = if kv_q4 { c.num_kv_heads } else { 1 };
+      let q4_c = if kv_q4 { 32 } else { 1 };
+      let q4_s = if kv_q4 { 8 } else { 1 };
       layers.push(Qwen4LayerState {
         conv: transfer(Tensor<f32>([1, 1, 1]), Memory::HBM),
         s: transfer(Tensor<f32>([1, 1, 1]), Memory::HBM),
-        k: transfer(Tensor<f16>([rows, c.num_kv_heads, 256]), Memory::HBM),
-        v: transfer(Tensor<f16>([rows, c.num_kv_heads, 256]), Memory::HBM),
+        k: transfer(Tensor<f16>([f16_r, f16_h, f16_d]), Memory::HBM),
+        v: transfer(Tensor<f16>([f16_r, f16_h, f16_d]), Memory::HBM),
+        k_q4_codes: transfer(Tensor<u32>([q4_r, q4_h, q4_c]), Memory::HBM),
+        k_q4_scales: transfer(Tensor<f16>([q4_r, q4_h, q4_s]), Memory::HBM),
+        v_q4_codes: transfer(Tensor<u32>([q4_r, q4_h, q4_c]), Memory::HBM),
+        v_q4_scales: transfer(Tensor<f16>([q4_r, q4_h, q4_s]), Memory::HBM),
         idx_tail: q4_zeros_2d(c.indexer_compress_ratio, 128),
         idx_pooled_k: q4_zeros_2d(max_groups, 128),
       });
@@ -159,6 +334,10 @@ pub fn new_qwen4_state(c: &Config, max_seq: i32) -> Qwen4State {
         s: deltanet_state(c.linear_v_heads),
         k: transfer(Tensor<f16>([1, 1, 1]), Memory::HBM),
         v: transfer(Tensor<f16>([1, 1, 1]), Memory::HBM),
+        k_q4_codes: transfer(Tensor<u32>([1, 1, 1]), Memory::HBM),
+        k_q4_scales: transfer(Tensor<f16>([1, 1, 1]), Memory::HBM),
+        v_q4_codes: transfer(Tensor<u32>([1, 1, 1]), Memory::HBM),
+        v_q4_scales: transfer(Tensor<f16>([1, 1, 1]), Memory::HBM),
         idx_tail: q4_zeros_2d(1, 1),
         idx_pooled_k: q4_zeros_2d(1, 1),
       });
@@ -175,17 +354,35 @@ pub fn new_qwen4_state(c: &Config, max_seq: i32) -> Qwen4State {
   let mut idx_lengths = Tensor<i32>([1]);
   idx_lengths[0] = 0;
   let mut ple_ctx = Vec<i64>::new();
+  let mut ple_rows = Vec<i64>::new();
   let mut ple_state_len = 1;
   let mut ple_embed = 8;
   if c.ple_layer_idx >= 0 {
     for i in 0..c.ple_ngram_size - 1 {
       ple_ctx.push(c.eos_token_id as i64);
     }
+    let ple_heads = (c.ple_ngram_size - 1) * c.ple_heads_per_ngram;
+    for i in 0..ple_heads {
+      ple_rows.push(0i64);
+    }
     ple_state_len = (c.ple_conv_kernel_size - 1) * c.ple_ngram_size;
     ple_embed = c.ple_embed_dim;
   }
+  let e4m3_lut = make_e4m3_lut();
+  let mut pos_init = Tensor<i32>([1]);
+  pos_init[0] = 0;
+  let no_graph = env_is_set("VX_NO_GRAPH") || env_is_set("VX_CUDA_SYNC") || env_is_set("VX_TIME_KERNEL");
+  let null_p : *mut i8 = null_mut<i8>();
+  let gstream : *mut i8 = if no_graph { null_p } else { create_graph_stream() };
+  let mut pre_execs = Vec<*mut i8>::new();
+  let mut shared_execs = Vec<*mut i8>::new();
+  for i in 0..c.num_layers {
+    pre_execs.push(null_p);
+    shared_execs.push(null_p);
+  }
   return Qwen4State {
     max_seq: max_seq,
+    kv_q4: kv_q4,
     tok_gpu: transfer(Tensor<i32>([1]), Memory::HBM),
     res_hc: q4_zeros_1d(hc_dim),
     hc_xn: q4_zeros_1d(hc_dim),
@@ -208,7 +405,8 @@ pub fn new_qwen4_state(c: &Config, max_seq: i32) -> Qwen4State {
     idx_top_groups: transfer(Tensor<i32>([1, group_budget]), Memory::HBM),
     idx_tokens: transfer(Tensor<i32>([c.indexer_budget + c.indexer_compress_ratio]), Memory::HBM),
     ple_ctx: ple_ctx,
-    e4m3_lut: make_e4m3_lut(),
+    ple_rows: ple_rows,
+    e4m3_lut: e4m3_lut,
     ple_emb: q4_zeros_1d(ple_embed),
     ple_k: q4_zeros_1d(hc_dim),
     ple_v: q4_zeros_1d(c.hidden_size),
@@ -226,14 +424,25 @@ pub fn new_qwen4_state(c: &Config, max_seq: i32) -> Qwen4State {
     shared_id: transfer(shared_id, Memory::HBM),
     shared_weight: q4_zeros_1d(1),
     shared_mlp: q4_zeros_2d(1, c.shared_expert_inter),
+    pack_d2h: q4_zeros_1d(c.hidden_size + 2 * c.experts_per_token),
+    routed_gpu: q4_zeros_1d(c.hidden_size),
+    packed_host: alloc_pinned_f32(c.hidden_size + 2 * c.experts_per_token),
+    routed_host: alloc_pinned_f32(c.hidden_size),
+    embed_host: alloc_pinned_f32(c.hidden_size),
+    ple_host: alloc_pinned_f32(ple_embed),
+    pos_gpu: transfer(pos_init, Memory::HBM),
+    graph_stream: gstream,
+    graph_enabled: !is_null_mut(gstream),
+    graph_state: 0,
+    suffix_exec: null_p,
+    pre_execs: pre_execs,
+    shared_execs: shared_execs,
     logits: q4_zeros_1d(c.vocab_size),
     cos: transfer(hcos, Memory::HBM),
     sin: transfer(hsin, Memory::HBM),
     layers: layers,
   };
 }
-
-// ------------------------------------------------ hyper-connection kernels ---
 
 /// Repeats `x` [hidden] into `res_hc` [hc * hidden].
 fn hc_init(
@@ -257,42 +466,87 @@ fn hc_init(
   return;
 }
 
-/// Independent RMSNorm over each of `groups` contiguous blocks of `group_size` elements, times `w`.
-fn grouped_rms_norm_f32(
+/// Single-kernel independent RMSNorm over each of `groups` contiguous blocks of `group_size`
+/// elements, times `w`.
+pkg fn grouped_rms_norm_f32(
   y: &mut Tensor<f32, [?], Memory::HBM>,
-  scales: &mut Tensor<f32, [?], Memory::HBM>,
   x: &Tensor<f32, [?], Memory::HBM>,
   w: &Tensor<f32, [?], Memory::HBM>,
   groups: i32,
   group_size: i32,
   eps: f32
 ) -> void {
+  let mut y2 : Tensor<f32, [?, ?], Memory::HBM> = unsafe {
+    tensor_view_2d(y.as_mut_ptr(), groups, group_size)
+  };
   spawn on(Topology::Device) {
     for g in 0..groups across blocks {
       let mut part = unsafe { Tensor<f32, [256], Memory::SMEM>::uninit() };
       for l in 0..256 across lanes {
-        let base = g * group_size;
         let mut s : f32 = 0.0;
-        let mut i = l;
-        while i < group_size {
-          let v = x[base + i];
-          s = s + v * v;
-          i = i + 256;
+        for j in 0..(group_size + 255) / 256 {
+          let i = j * 256 + l;
+          if i < group_size {
+            let v = x[g * group_size + i];
+            s = s + v * v;
+          }
         }
         part[l] = s;
       }
       let ss = lanes::sum(&part, 256);
-      scales[g] = 1.0 / (ss / (group_size as f32) + eps).sqrt();
+      let inv = 1.0 / (ss / (group_size as f32) + eps).sqrt();
+      for l in 0..256 across lanes {
+        for j in 0..(group_size + 255) / 256 {
+          if j * 256 + l < group_size {
+            y2[g][j * 256 + l] = x[g * group_size + j * 256 + l] * inv * w[g * group_size + j * 256 + l];
+          }
+        }
+      }
     }
   }
-  let total = groups * group_size;
+  return;
+}
+
+/// Fused `hc_combine` + `grouped_rms_norm_f32`: updates `res_hc[g, d] += inject[g] * block_out[d]`
+/// and immediately writes the RMS-normalized streams into `y`.
+fn hc_combine_and_norm(
+  y: &mut Tensor<f32, [?], Memory::HBM>,
+  res_hc: &mut Tensor<f32, [?], Memory::HBM>,
+  block_out: &Tensor<f32, [?], Memory::HBM>,
+  inject: &Tensor<f32, [?], Memory::HBM>,
+  w: &Tensor<f32, [?], Memory::HBM>,
+  hc: i32,
+  hidden: i32,
+  eps: f32
+) -> void {
+  let mut y2 : Tensor<f32, [?, ?], Memory::HBM> = unsafe {
+    tensor_view_2d(y.as_mut_ptr(), hc, hidden)
+  };
+  let mut r2 : Tensor<f32, [?, ?], Memory::HBM> = unsafe {
+    tensor_view_2d(res_hc.as_mut_ptr(), hc, hidden)
+  };
   spawn on(Topology::Device) {
-    for b in 0..(total + 255) / 256 across blocks {
-      for l in 0..256 across lanes {
-        let idx = b * 256 + l;
-        if idx < total {
-          let g = idx / group_size;
-          y[idx] = x[idx] * scales[g] * w[idx];
+    for g in 0..hc across blocks {
+      let mut part = unsafe { Tensor<f32, [512], Memory::SMEM>::uninit() };
+      let inj = inject[g];
+      for l in 0..512 across lanes {
+        let mut s : f32 = 0.0;
+        for j in 0..(hidden + 511) / 512 {
+          if j * 512 + l < hidden {
+            let v = r2[g][j * 512 + l] + inj * block_out[j * 512 + l];
+            r2[g][j * 512 + l] = v;
+            s = s + v * v;
+          }
+        }
+        part[l] = s;
+      }
+      let ss = lanes::sum(&part, 512);
+      let inv = 1.0 / (ss / (hidden as f32) + eps).sqrt();
+      for l in 0..512 across lanes {
+        for j in 0..(hidden + 511) / 512 {
+          if j * 512 + l < hidden {
+            y2[g][j * 512 + l] = r2[g][j * 512 + l] * inv * w[g * hidden + j * 512 + l];
+          }
         }
       }
     }
@@ -361,7 +615,7 @@ fn hc_inject_act(inject: &mut Tensor<f32, [?], Memory::HBM>, hc: i32) -> void {
 }
 
 /// res_hc[g * hidden + d] += inject[g] * block_out[d].
-fn hc_combine(
+pkg fn hc_combine(
   res_hc: &mut Tensor<f32, [?], Memory::HBM>,
   block_out: &Tensor<f32, [?], Memory::HBM>,
   inject: &Tensor<f32, [?], Memory::HBM>,
@@ -385,23 +639,39 @@ fn hc_combine(
 }
 
 /// Runs one Qwen4 hyper-connection mix (and computes per-stream inject weights when `has_inject`).
-fn hc_mix(
+/// When `combine_prev` is true, fuses the prior sub-block's `hc_combine` into the RMSNorm kernel.
+pkg fn hc_mix(
   out: &mut Tensor<f32, [?], Memory::HBM>,
   inject: &mut Tensor<f32, [?], Memory::HBM>,
-  scales: &mut Tensor<f32, [?], Memory::HBM>,
   xn: &mut Tensor<f32, [?], Memory::HBM>,
   lo: &mut Tensor<f32, [?], Memory::HBM>,
   up: &mut Tensor<f32, [?], Memory::HBM>,
-  res_hc: &Tensor<f32, [?], Memory::HBM>,
+  res_hc: &mut Tensor<f32, [?], Memory::HBM>,
+  block_out: &Tensor<f32, [?], Memory::HBM>,
   hc_w: &HyperConnWeights,
   hc: i32,
   lr: i32,
   hidden: i32,
   eps: f32,
-  has_inject: bool
+  has_inject: bool,
+  combine_prev: bool
 ) -> void {
   let hc_dim = hc * hidden;
-  grouped_rms_norm_f32(xn, scales, res_hc, &hc_w.norm, hc, hidden, eps);
+  if combine_prev {
+    hc_combine_and_norm(xn, res_hc, block_out, inject, &hc_w.norm, hc, hidden, eps);
+  } else {
+    grouped_rms_norm_f32(xn, res_hc, &hc_w.norm, hc, hidden, eps);
+  }
+  if hc_w.down.dtype == U4 && hc_w.up.dtype == U4 && hidden % 8 == 0 && lr % 2 == 0 {
+    let half_lr = lr / 2;
+    if has_inject {
+      hc_down_silu_inject_q4(lo, inject, &hc_w.down.codes, &hc_w.down.group_scales, &hc_w.inject, xn, lr, hc, hc_dim, half_lr, half_lr + hc);
+    } else {
+      hc_down_silu_inject_q4(lo, inject, &hc_w.down.codes, &hc_w.down.group_scales, &hc_w.inject, xn, lr, hc, hc_dim, half_lr, half_lr);
+    }
+    hc_up_weighted_mean_q4(out, &hc_w.up.codes, &hc_w.up.group_scales, lo, xn, hc, hidden, lr);
+    return;
+  }
   matvec(lo, &hc_w.down, xn, lr, hc_dim);
   scale_silu_inplace(lo, 1.0 / (hc as f32), lr);
   matvec(up, &hc_w.up, lo, hc_dim, lr);
@@ -413,19 +683,88 @@ fn hc_mix(
   return;
 }
 
-// ------------------------------------------------------------- PLE kernels ---
+/// Reads row `token_id` from the host-mmap'd BF16 embedding table into pinned host memory and
+/// copies directly into `s.x` without allocating GPU memory.
+pkg fn embed_lookup_host(w: &Qwen4Weights, s: &mut Qwen4State, token_id: i32) -> void {
+  let hidden = w.config.hidden_size;
+  let dst_host : *mut f32 = s.embed_host;
+  let row_ptr : *const bf16 = offset(w.embed_host_ptr, i64::from(token_id) * i64::from(hidden));
+  for d in 0..hidden {
+    let d64 = i64::from(d);
+    unsafe { dst_host[d64] = row_ptr[d64] as f32; }
+  }
+  let bytes = (i64::from(hidden) * 4) as usize;
+  let _rc = unsafe {
+    cudaMemcpyAsync(s.x.as_mut_ptr(), dst_host as *const f32, bytes, 1, vx_cuda_get_stream())
+  };
+  return;
+}
 
-/// Computes the PLE n-gram embedding for `token_id` on the host from the mmap'd `w.ple.ngram`
-/// table (keeping 20.48 GB out of GPU VRAM) and uploads the small [ple_embed_dim] f32 vector.
-fn ple_lookup_host(w: &Qwen4Weights, s: &mut Qwen4State, token_id: i32) -> void {
+pkg fn ple_row_bytes(ple: &PleWeights) -> i64 {
+  let hd = ple.ngram_head_dim as i64;
+  if ple.ngram_dtype == Q4_BLOCK {
+    return (hd / 32) * 18;
+  }
+  if ple.ngram_dtype == F8E4M3 {
+    return hd;
+  }
+  return hd * 2;
+}
+
+/// Decodes one host-mmap'd PLE n-gram table row (`Q4_BLOCK`, `F8E4M3`, or `BF16`) into `dst[0..ple_hd]`.
+pkg fn ple_decode_row_host(dst: *mut f32, ple: &PleWeights, row: i64, e4m3_lut: &Vec<f32>) -> void {
+  let ple_hd = ple.ngram_head_dim;
+  let scale = ple.ngram_scale;
+  let ptr = ple.ngram_ptr;
+  let dt = ple.ngram_dtype;
+  if dt == Q4_BLOCK {
+    let nblocks = ple_hd / 32;
+    let row_bytes = i64::from(nblocks) * 18;
+    let row_base : *mut i8 = offset_mut(ptr, row * row_bytes);
+    for b in 0..nblocks {
+      let blk_ptr : *mut i8 = offset_mut(row_base, i64::from(b) * 18);
+      let sc_ptr : *mut f16 = blk_ptr;
+      let sc = (unsafe { sc_ptr[0] } as f32) * scale;
+      let q_ptr : *mut i8 = offset_mut(blk_ptr, 2);
+      let out_off = i64::from(b * 32);
+      for j in 0..16 {
+        let j64 = i64::from(j);
+        let byte : i32 = i32::from(unsafe { q_ptr[j64] }) & 255;
+        let lo = (byte & 15) - 8;
+        let hi = (byte >> 4) - 8;
+        unsafe {
+          dst[out_off + 2 * j64] = (lo as f32) * sc;
+          dst[out_off + 2 * j64 + 1] = (hi as f32) * sc;
+        }
+      }
+    }
+    return;
+  }
+  if dt == F8E4M3 {
+    let row_ptr : *mut i8 = offset_mut(ptr, row * (ple_hd as i64));
+    for d in 0..ple_hd {
+      let d64 = i64::from(d);
+      let code : i32 = i32::from(unsafe { row_ptr[d64] }) & 255;
+      unsafe { dst[d64] = e4m3_lut.get(code) * scale; }
+    }
+    return;
+  }
+  let row_ptr : *mut bf16 = offset_mut(ptr, row * (ple_hd as i64) * 2);
+  for d in 0..ple_hd {
+    let d64 = i64::from(d);
+    unsafe { dst[d64] = (row_ptr[d64] as f32) * scale; }
+  }
+  return;
+}
+
+/// Computes the PLE n-gram row indices for `token_id`, updates `s.ple_ctx`, and issues async
+/// `MADV_WILLNEED` prefetches for all heads before layer 0 so SSD reads overlap layers 0..ple_layer_idx.
+fn ple_prefetch_host(w: &Qwen4Weights, s: &mut Qwen4State, token_id: i32) -> void {
   let c = &w.config;
   let ngram = c.ple_ngram_size;
   let heads_per = c.ple_heads_per_ngram;
-  let ple_embed = c.ple_embed_dim;
-  let ple_hd = w.ple.ngram_head_dim;
   let eos = c.eos_token_id as i64;
 
-  // Build shifted context [tok, prev_1, ..., prev_{ngram-1}] with EOS window reset.
   let mut ctx = Vec<i64>::new();
   ctx.push(token_id as i64);
   let mut hit_eos = false;
@@ -438,7 +777,6 @@ fn ple_lookup_host(w: &Qwen4Weights, s: &mut Qwen4State, token_id: i32) -> void 
       ctx.push(prev_tok);
     }
   }
-  // Shift persistent context right and insert current token at index 0.
   let mut j = ngram - 2;
   while j > 0 {
     s.ple_ctx.set(j, s.ple_ctx.get(j - 1));
@@ -448,10 +786,8 @@ fn ple_lookup_host(w: &Qwen4Weights, s: &mut Qwen4State, token_id: i32) -> void 
     s.ple_ctx.set(0, token_id as i64);
   }
 
-  let mut emb = Tensor<f32>([ple_embed]);
-  let scale = w.ple.ngram_scale;
   let ptr = w.ple.ngram_ptr;
-  let is_fp8 = w.ple.ngram_is_fp8;
+  let row_bytes = ple_row_bytes(&w.ple);
   for n in 2..ngram + 1 {
     let mut mixed = ctx.get(0) * w.ple.multipliers.get(0);
     for k in 1..n {
@@ -460,23 +796,39 @@ fn ple_lookup_host(w: &Qwen4Weights, s: &mut Qwen4State, token_id: i32) -> void 
     for g in 0..heads_per {
       let h = (n - 2) * heads_per + g;
       let row = (mixed % w.ple.head_vocab_sizes.get(h)) + w.ple.head_offsets.get(h);
-      assert(row >= 0 && row < w.ple.ngram_rows, "ple_lookup_host: n-gram row out of bounds");
-      let dst = h * ple_hd;
-      if is_fp8 {
-        let row_ptr : *mut i8 = offset_mut(ptr, row * (ple_hd as i64));
-        for d in 0..ple_hd {
-          let code : i32 = i32::from(unsafe { row_ptr[d as i64] }) & 255;
-          emb[dst + d] = s.e4m3_lut.get(code) * scale;
-        }
-      } else {
-        let row_ptr : *mut bf16 = offset_mut(ptr, row * (ple_hd as i64) * 2);
-        for d in 0..ple_hd {
-          emb[dst + d] = (unsafe { row_ptr[d as i64] } as f32) * scale;
-        }
-      }
+      assert(row >= 0 && row < w.ple.ngram_rows, "ple_prefetch_host: n-gram row out of bounds");
+      s.ple_rows.set(h, row);
+      let byte_off = row * row_bytes;
+      let page_off = (byte_off / 4096) * 4096;
+      let span : i64 = if byte_off - page_off + row_bytes > 4096 { 8192 } else { 4096 };
+      unsafe { let _ = madvise(offset_mut(ptr, page_off), span as usize, 3); }
     }
   }
-  s.ple_emb = transfer(emb, Memory::HBM);
+  return;
+}
+
+/// Reads the prefetched PLE n-gram rows on the host into pinned memory and copies directly into
+/// `ple_emb` without allocating GPU memory.
+fn ple_upload_host_into(
+  ple_emb: &mut Tensor<f32, [?], Memory::HBM>,
+  ple_host: *mut f32,
+  w: &Qwen4Weights,
+  ple_rows: &Vec<i64>,
+  e4m3_lut: &Vec<f32>
+) -> void {
+  let c = &w.config;
+  let ple_heads = (c.ple_ngram_size - 1) * c.ple_heads_per_ngram;
+  let ple_embed = c.ple_embed_dim;
+  let ple_hd = w.ple.ngram_head_dim;
+  for h in 0..ple_heads {
+    let row = ple_rows.get(h);
+    let dst_h : *mut f32 = offset_mut(ple_host, i64::from(h * ple_hd));
+    ple_decode_row_host(dst_h, &w.ple, row, e4m3_lut);
+  }
+  let bytes = (i64::from(ple_embed) * 4) as usize;
+  let _rc = unsafe {
+    cudaMemcpyAsync(ple_emb.as_mut_ptr(), ple_host as *const f32, bytes, 1, vx_cuda_get_stream())
+  };
   return;
 }
 
@@ -573,11 +925,9 @@ fn ple_dilated_conv_add(
   return;
 }
 
-// ----------------------------------------------------- QSA indexer kernels ---
-
 /// Norms + partial RoPE on indexer Q (`idx_q_heads` heads of 128), and appends raw indexer K into
 /// `idx_tail`, pooling completed groups of `compress_ratio` tokens into `idx_pooled_k`.
-fn qsa_update_and_q(
+pkg fn qsa_update_and_q(
   idx_q_out: &mut Tensor<f32, [?, ?], Memory::HBM>,
   idx_tail: &mut Tensor<f32, [?, ?], Memory::HBM>,
   idx_pooled_k: &mut Tensor<f32, [?, ?], Memory::HBM>,
@@ -670,9 +1020,105 @@ fn qsa_update_and_q(
   return;
 }
 
+/// Dynamic-position variant of `qsa_update_and_q` reading `pos = pos_buf[0]` on GPU for CUDA graph capture.
+fn qsa_update_and_q_dyn(
+  idx_q_out: &mut Tensor<f32, [?, ?], Memory::HBM>,
+  idx_tail: &mut Tensor<f32, [?, ?], Memory::HBM>,
+  idx_pooled_k: &mut Tensor<f32, [?, ?], Memory::HBM>,
+  idx_qk: &Tensor<f32, [?], Memory::HBM>,
+  idx_q_norm: &Tensor<f32, [?], Memory::HBM>,
+  idx_k_norm: &Tensor<f32, [?], Memory::HBM>,
+  cos: &Tensor<f32, [?, ?], Memory::HBM>,
+  sin: &Tensor<f32, [?, ?], Memory::HBM>,
+  pos_buf: &Tensor<i32, [?], Memory::HBM>,
+  idx_q_heads: i32,
+  rot: i32,
+  compress_ratio: i32,
+  eps: f32
+) -> void {
+  let half = rot / 2;
+  spawn on(Topology::Device) {
+    for h in 0..idx_q_heads across blocks {
+      let mut x = unsafe { Tensor<f32, [128], Memory::SMEM>::uninit() };
+      let mut part = unsafe { Tensor<f32, [128], Memory::SMEM>::uninit() };
+      for i in 0..128 across lanes {
+        let a = idx_qk[h * 128 + i];
+        x[i] = a;
+        part[i] = a * a;
+      }
+      let ss = lanes::sum(&part, 128);
+      let inv = 1.0 / (ss / 128.0 + eps).sqrt();
+      let pos = pos_buf[0];
+      for i in 0..128 across lanes {
+        let a = x[i] * inv * idx_q_norm[i];
+        let mut r = a;
+        if i < rot {
+          let mut j = i;
+          let mut sign : f32 = -1.0;
+          let mut partner = i + half;
+          if i >= half {
+            j = i - half;
+            sign = 1.0;
+            partner = i - half;
+          }
+          let b = x[partner] * inv * idx_q_norm[partner];
+          r = a * cos[pos][j] + sign * b * sin[pos][j];
+        }
+        idx_q_out[h][i] = r;
+      }
+    }
+  }
+  spawn on(Topology::Device) {
+    for b in 0..1 across blocks {
+      let mut x = unsafe { Tensor<f32, [128], Memory::SMEM>::uninit() };
+      let mut part = unsafe { Tensor<f32, [128], Memory::SMEM>::uninit() };
+      let pos = pos_buf[0];
+      let slot = pos % compress_ratio;
+      let group_idx = pos / compress_ratio;
+      let start_pos = group_idx * compress_ratio;
+      let do_pool = (pos + 1) % compress_ratio == 0;
+      for i in 0..128 across lanes {
+        idx_tail[slot][i] = idx_qk[idx_q_heads * 128 + i];
+        let mut a : f32 = 0.0;
+        if do_pool {
+          let mut sum : f32 = 0.0;
+          for t in 0..compress_ratio {
+            sum = sum + idx_tail[t][i];
+          }
+          a = sum / (compress_ratio as f32);
+        }
+        x[i] = a;
+        part[i] = a * a;
+      }
+      let ss = lanes::sum(&part, 128);
+      let inv = 1.0 / (ss / 128.0 + eps).sqrt();
+      for i in 0..128 across lanes {
+        if do_pool {
+          let a = x[i] * inv * idx_k_norm[i];
+          let mut r = a;
+          if i < rot {
+            let mut j = i;
+            let mut sign : f32 = -1.0;
+            let mut partner = i + half;
+            if i >= half {
+              j = i - half;
+              sign = 1.0;
+              partner = i - half;
+            }
+            let b = x[partner] * inv * idx_k_norm[partner];
+            r = a * cos[start_pos][j] + sign * b * sin[start_pos][j];
+          }
+          idx_pooled_k[group_idx][i] = r;
+        }
+      }
+    }
+  }
+  return;
+}
+
 /// Scores every completed compression group `0..complete_groups`:
 /// scores[0][g] = sum_{h=0..idx_q_heads-1} max(0, idx_q[h] . pooled_k[g]) / sqrt(128).
-fn qsa_score_groups(
+pkg fn qsa_score_groups(
   scores: &mut Tensor<f32, [?, ?], Memory::HBM>,
   idx_q: &Tensor<f32, [?, ?], Memory::HBM>,
   pooled_k: &Tensor<f32, [?, ?], Memory::HBM>,
@@ -705,8 +1151,7 @@ fn qsa_score_groups(
   return;
 }
 
-/// Sets `t[0] = v` on GPU.
-fn set_i32_0(t: &mut Tensor<i32, [?], Memory::HBM>, v: i32) -> void {
+pkg fn set_i32_0(t: &mut Tensor<i32, [?], Memory::HBM>, v: i32) -> void {
   spawn on(Topology::Device) {
     for b in 0..1 across blocks {
       for l in 0..1 across lanes {
@@ -719,7 +1164,7 @@ fn set_i32_0(t: &mut Tensor<i32, [?], Memory::HBM>, v: i32) -> void {
 
 /// Expands `group_budget` selected group indices into `group_budget * compress_ratio` KV indices,
 /// plus any incomplete tail tokens `complete_groups * compress_ratio ..= pos`.
-fn qsa_expand_indices(
+pkg fn qsa_expand_indices(
   tokens_out: &mut Tensor<i32, [?], Memory::HBM>,
   top_groups: &Tensor<i32, [?, ?], Memory::HBM>,
   group_budget: i32,
@@ -748,8 +1193,6 @@ fn qsa_expand_indices(
   return;
 }
 
-// -------------------------------------------------------------- MoE helpers ---
-
 fn zero_f32_gpu(y: &mut Tensor<f32, [?], Memory::HBM>, n: i32) -> void {
   spawn on(Topology::Device) {
     for b in 0..(n + 255) / 256 across blocks {
@@ -760,6 +1203,64 @@ fn zero_f32_gpu(y: &mut Tensor<f32, [?], Memory::HBM>, n: i32) -> void {
         }
       }
     }
+  }
+  return;
+}
+
+pkg fn zero_f32_2d_gpu(t: &mut Tensor<f32, [?, ?], Memory::HBM>, a: i32, b: i32) -> void {
+  spawn on(Topology::Device) {
+    for i in 0..a across blocks {
+      for jb in 0..(b + 127) / 128 across blocks {
+        for l in 0..128 across lanes {
+          let j = jb * 128 + l;
+          if j < b {
+            t[i][j] = 0.0;
+          }
+        }
+      }
+    }
+  }
+  return;
+}
+
+fn zero_f32_3d_gpu(t: &mut Tensor<f32, [?, ?, ?], Memory::HBM>, a: i32, b: i32, c: i32) -> void {
+  spawn on(Topology::Device) {
+    for i in 0..a across blocks {
+      for j in 0..b across blocks {
+        for kb in 0..(c + 127) / 128 across blocks {
+          for l in 0..128 across lanes {
+            let k = kb * 128 + l;
+            if k < c {
+              t[i][j][k] = 0.0;
+            }
+          }
+        }
+      }
+    }
+  }
+  return;
+}
+
+/// Resets all recurrent Qwen4 state (DeltaNet `conv`/`s`, QSA `idx_tail`, PLE context/conv) to
+/// position 0 in place without reallocating GPU buffers or reloading weights.
+pub fn reset_qwen4_state(c: &Config, s: &mut Qwen4State) -> void {
+  let conv_heads = 2 * c.linear_k_heads + c.linear_v_heads;
+  let mut l = 0;
+  for ls in s.layers.iter_mut() {
+    if (l + 1) % c.full_attention_interval == 0 {
+      zero_f32_2d_gpu(&mut ls.idx_tail, c.indexer_compress_ratio, 128);
+    } else {
+      zero_f32_3d_gpu(&mut ls.conv, conv_heads, 128, 3);
+      zero_f32_3d_gpu(&mut ls.s, c.linear_v_heads, 128, 128);
+    }
+    l = l + 1;
+  }
+  if c.ple_layer_idx >= 0 {
+    for i in 0..c.ple_ngram_size - 1 {
+      s.ple_ctx.set(i, c.eos_token_id as i64);
+    }
+    let state_len = (c.ple_conv_kernel_size - 1) * c.ple_ngram_size;
+    zero_f32_2d_gpu(&mut s.ple_conv_state, c.hc_count * c.hidden_size, state_len);
   }
   return;
 }
@@ -779,27 +1280,70 @@ fn q4_shared_gate(
   return;
 }
 
-/// Computes MoE + shared expert output into `out` (overwriting `out`). Supports BF16, FP8
-/// (`FORMAT_FP8_MOE` / `FORMAT_FP8`), and Q4_0 (`FORMAT_Q4_0` / `FORMAT_Q4_0_Q6`) routed and
-/// shared experts.
-fn moe_qwen4(
-  e: &mut Experts,
+fn pack_cpu_moe_input(
+  packed: &mut Tensor<f32, [?], Memory::HBM>,
+  xn: &Tensor<f32, [?], Memory::HBM>,
+  ids: &Tensor<i32, [?], Memory::HBM>,
+  weights: &Tensor<f32, [?], Memory::HBM>,
+  hidden: i32,
+  k: i32
+) -> void {
+  let total = hidden + 2 * k;
+  spawn on(Topology::Device) {
+    for b in 0..(total + 255) / 256 across blocks {
+      for l in 0..256 across lanes {
+        let i = b * 256 + l;
+        if i < hidden {
+          packed[i] = xn[i];
+        } else if i < hidden + k {
+          packed[i] = ids[i - hidden] as f32;
+        } else if i < total {
+          packed[i] = weights[i - hidden - k];
+        }
+      }
+    }
+  }
+  return;
+}
+
+fn add_f32_gpu(
+  dst: &mut Tensor<f32, [?], Memory::HBM>,
+  src: &Tensor<f32, [?], Memory::HBM>,
+  n: i32
+) -> void {
+  spawn on(Topology::Device) {
+    for b in 0..(n + 255) / 256 across blocks {
+      for l in 0..256 across lanes {
+        let i = b * 256 + l;
+        if i < n {
+          dst[i] = dst[i] + src[i];
+        }
+      }
+    }
+  }
+  return;
+}
+
+fn run_shared_expert_gpu(
   out: &mut Tensor<f32, [?], Memory::HBM>,
   xn: &Tensor<f32, [?], Memory::HBM>,
+  router_logits: &Tensor<f32, [?], Memory::HBM>,
   shared_weight: &mut Tensor<f32, [?], Memory::HBM>,
   shared_mlp: &mut Tensor<f32, [?, ?], Memory::HBM>,
   shared_id: &Tensor<i32, [?], Memory::HBM>,
   layer: &Qwen4Layer,
-  c: &Config
+  shared: i32,
+  hidden: i32,
+  num_experts: i32
 ) -> void {
-  let k = c.experts_per_token;
-  let inter = c.moe_intermediate_size;
-  let shared = c.shared_expert_inter;
-  let hidden = c.hidden_size;
+  if layer.shared_gate_up.dtype == U4 && shared % 4 == 0 && hidden % 8 == 0 {
+    assert(layer.shared_down.dtype == U4, "shared expert gate_up and down must have the same dtype");
+    shared_swiglu_q4(shared_mlp, &layer.shared_gate_up.codes, &layer.shared_gate_up.group_scales, xn, shared, hidden);
+    shared_down_q4_write(out, &layer.shared_down.codes, &layer.shared_down.group_scales, router_logits, shared_mlp, hidden, shared, num_experts);
+    return;
+  }
   zero_f32_gpu(out, hidden);
-  nn_matvec(&mut e.router_logits, &layer.router, xn, c.num_experts + 1, hidden);
-  nn_top_k(&mut e.ids, &mut e.weights, &e.router_logits, c.num_experts, k);
-  q4_shared_gate(shared_weight, &e.router_logits, c.num_experts);
+  q4_shared_gate(shared_weight, router_logits, num_experts);
   if layer.shared_gate_up.dtype == U4 {
     assert(layer.shared_down.dtype == U4, "shared expert gate_up and down must have the same dtype");
     moe_swiglu_q4_blocks(shared_mlp, &layer.shared_gate_up.codes, &layer.shared_gate_up.group_scales, shared_id, xn, 1, shared, hidden, 1);
@@ -813,6 +1357,119 @@ fn moe_qwen4(
     nn_moe_swiglu(shared_mlp, &layer.shared_gate_up.bf16, shared_id, xn, 1, shared, hidden, 1);
     nn_moe_down_add(out, &layer.shared_down.bf16, shared_id, shared_weight, shared_mlp, 1, hidden, shared, 1);
   }
+  return;
+}
+
+/// Computes how many active experts (`0 .. total - 1`) to stream over PCIe to the GPU in parallel
+/// with CPU workers (default ~34% to match the ~2:1 CPU:PCIe bandwidth ratio; override via
+/// `VX_SMALL_GPU_PCT=0..80`).
+pkg fn small_gpu_split(total: i32) -> i32 {
+  if total < 4 {
+    return 0;
+  }
+  let mut pct = 40;
+  let ev = unsafe { getenv("VX_SMALL_GPU_PCT") };
+  if !is_null(ev) {
+    pct = unsafe { atoi(ev) };
+  }
+  if pct <= 0 {
+    return 0;
+  }
+  if pct > 80 {
+    pct = 80;
+  }
+  let mut g = (total * pct + 50) / 100;
+  if g >= total {
+    g = total - 1;
+  }
+  return g;
+}
+
+fn dispatch_cpu_moe_one_tok(
+  pool: &CpuMoePool,
+  layer: &Qwen4Layer,
+  block_out: &mut Tensor<f32, [?], Memory::HBM>,
+  x: &Tensor<f32, [?], Memory::HBM>,
+  packed_host: *const f32,
+  routed_host: *mut f32,
+  k: i32,
+  inter: i32,
+  hidden: i32,
+  num_experts: i32,
+  stream: *mut i8
+) -> void {
+  let gpu_k = if !is_null_mut(layer.pinned_experts) && layer.cpu_gate_up.dtype == U4 && hidden % 32 == 0 && inter % 32 == 0 {
+    small_gpu_split(k)
+  } else {
+    0
+  };
+  if gpu_k > 0 {
+    let cpu_k = k - gpu_k;
+    cpu_moe_dispatch_pinned_bg(pool, layer, packed_host, cpu_k, k, inter, hidden, num_experts);
+    unsafe {
+      vx_q4_moe_stream_one_tok(
+        block_out.as_mut_ptr(),
+        x.as_ptr(),
+        layer.pinned_experts as *const u8,
+        packed_host,
+        cpu_k,
+        k,
+        k,
+        inter,
+        hidden,
+        stream
+      );
+    }
+    cpu_moe_dispatch_pinned_finish(pool, routed_host, hidden);
+  } else {
+    cpu_moe_dispatch_ptr(pool, layer, packed_host, routed_host, k, inter, hidden, num_experts);
+  }
+  return;
+}
+
+/// Computes MoE + shared expert output into `out` (overwriting `out`). Supports BF16, FP8
+/// (`FORMAT_FP8_MOE` / `FORMAT_FP8`), and Q4_0 (`FORMAT_Q4_0` / `FORMAT_Q4_0_Q6`) routed and
+/// shared experts, on GPU or via CPU-offloaded host mmap (`layer.cpu_moe`).
+pkg fn moe_qwen4(
+  e: &mut Experts,
+  out: &mut Tensor<f32, [?], Memory::HBM>,
+  xn: &Tensor<f32, [?], Memory::HBM>,
+  shared_weight: &mut Tensor<f32, [?], Memory::HBM>,
+  shared_mlp: &mut Tensor<f32, [?, ?], Memory::HBM>,
+  shared_id: &Tensor<i32, [?], Memory::HBM>,
+  pack_d2h: &mut Tensor<f32, [?], Memory::HBM>,
+  routed_gpu: &mut Tensor<f32, [?], Memory::HBM>,
+  packed_host: *mut f32,
+  routed_host: *mut f32,
+  pool: &CpuMoePool,
+  layer: &Qwen4Layer,
+  c: &Config
+) -> void {
+  let k = c.experts_per_token;
+  let inter = c.moe_intermediate_size;
+  let shared = c.shared_expert_inter;
+  let hidden = c.hidden_size;
+  nn_matvec(&mut e.router_logits, &layer.router, xn, c.num_experts + 1, hidden);
+  nn_top_k(&mut e.ids, &mut e.weights, &e.router_logits, c.num_experts, k);
+  if layer.cpu_moe {
+    // Pack xn + ids + weights into one GPU buffer for a single pinned D2H copy, then overlap the
+    // GPU shared expert with the multi-threaded CPU routed experts and copy back with zero alloc.
+    pack_cpu_moe_input(pack_d2h, xn, &e.ids, &e.weights, hidden, k);
+    let pack_bytes = (i64::from(hidden + 2 * k) * 4) as usize;
+    let _d2h = unsafe {
+      vx_plugin_transfer_device_to_host(pack_d2h.as_mut_ptr(), packed_host, pack_bytes, 0u32)
+    };
+    run_shared_expert_gpu(out, xn, &e.router_logits, shared_weight, shared_mlp, shared_id, layer, shared, hidden, c.num_experts);
+    let st_moe = unsafe { vx_cuda_get_stream() };
+    dispatch_cpu_moe_one_tok(pool, layer, out, xn, packed_host as *const f32, routed_host, k, inter, hidden, c.num_experts, st_moe);
+    let out_bytes = (i64::from(hidden) * 4) as usize;
+    let _h2d = unsafe {
+      cudaMemcpyAsync(routed_gpu.as_mut_ptr(), routed_host as *const f32, out_bytes, 1, st_moe)
+    };
+    add_f32_gpu(out, routed_gpu, hidden);
+    return;
+  }
+  run_shared_expert_gpu(out, xn, &e.router_logits, shared_weight, shared_mlp, shared_id, layer, shared, hidden, c.num_experts);
   if layer.gate_up.dtype == U4 {
     assert(layer.down.dtype == U4, "routed experts gate_up and down must have the same dtype");
     moe_swiglu_q4_blocks(&mut e.mlp, &layer.gate_up.codes, &layer.gate_up.group_scales, &e.ids, xn, k, inter, hidden, c.num_experts);
@@ -829,11 +1486,36 @@ fn moe_qwen4(
   return;
 }
 
-// ------------------------------------------------------------- forward pass ---
-
 /// Runs one token `token_id` at position `pos` through all Qwen4 layers, updating `s.res_hc` and
 /// all per-layer caches (DeltaNet state, KV cache, QSA indexer cache, PLE conv & n-gram state).
+/// Runs any CPU-offloaded MoE layers on the calling thread.
 pub fn run_qwen4_token(w: &Qwen4Weights, s: &mut Qwen4State, token_id: i32, pos: i32) -> void {
+  let pool = new_cpu_moe_pool(1, w.config.experts_per_token, w.config.hidden_size, w.config.moe_intermediate_size, &s.e4m3_lut);
+  run_qwen4_token_impl(w, s, &pool, token_id, pos);
+  free_cpu_moe_pool(&pool);
+  return;
+}
+
+/// Like `run_qwen4_token`, using an external multi-threaded `CpuMoePool` for CPU-offloaded MoE
+/// layers.
+pub fn run_qwen4_token_with_pool(
+  w: &Qwen4Weights,
+  s: &mut Qwen4State,
+  pool: &CpuMoePool,
+  token_id: i32,
+  pos: i32
+) -> void {
+  run_qwen4_token_impl(w, s, pool, token_id, pos);
+  return;
+}
+
+fn run_qwen4_token_impl(
+  w: &Qwen4Weights,
+  s: &mut Qwen4State,
+  pool: &CpuMoePool,
+  token_id: i32,
+  pos: i32
+) -> void {
   let c = &w.config;
   let eps = c.rms_norm_eps as f32;
   assert(pos >= 0 && pos < s.max_seq, "the position is past the end of the KV cache");
@@ -852,43 +1534,389 @@ pub fn run_qwen4_token(w: &Qwen4Weights, s: &mut Qwen4State, token_id: i32, pos:
   let idx_qk_rows = (c.indexer_n_heads + c.indexer_kv_heads) * 128;
   let cr = c.indexer_compress_ratio;
   let group_budget = c.indexer_budget / cr;
+  let complete_groups = (pos + 1) / cr;
 
-  set_i32_0(&mut s.tok_gpu, token_id);
-  nn_embed(&mut s.x, &w.embed, &s.tok_gpu, hidden);
-  hc_init(&mut s.res_hc, &s.x, hc, hidden);
-  if w.ple.present {
-    ple_lookup_host(w, s, token_id);
+  // Determine the suffix_start: first layer >= (ple_layer_idx + 1) where all remaining layers
+  // run purely on GPU (no CPU MoE, no host PLE upload).
+  let mut suffix_start = if w.ple.present { c.ple_layer_idx + 1 } else { 0 };
+  for li in 0..c.num_layers {
+    if w.layers[li].cpu_moe && li + 1 > suffix_start {
+      suffix_start = li + 1;
+    }
   }
 
+  let use_dyn = s.graph_enabled && complete_groups <= group_budget && pos < 2048;
+  let gstream = s.graph_stream;
+  let null_p : *mut i8 = null_mut<i8>();
+  if use_dyn {
+    unsafe { vx_cuda_set_stream(gstream); }
+    set_i32_0(&mut s.pos_gpu, pos);
+  }
+
+  if w.ple.present {
+    ple_prefetch_host(w, s, token_id);
+  }
+  if w.embed_on_host {
+    embed_lookup_host(w, s, token_id);
+  } else {
+    set_i32_0(&mut s.tok_gpu, token_id);
+    nn_embed(&mut s.x, &w.embed, &s.tok_gpu, hidden);
+  }
+  hc_init(&mut s.res_hc, &s.x, hc, hidden);
+
+  let graph_mode = if use_dyn { s.graph_state } else { 0 };
+  let k_exp = c.experts_per_token;
+  let inter = c.moe_intermediate_size;
+  let shared = c.shared_expert_inter;
+  let pack_bytes = (i64::from(hidden + 2 * k_exp) * 4) as usize;
+  let out_bytes = (i64::from(hidden) * 4) as usize;
+
   let mut l = 0;
+  let mut pending_combine = false;
+  let mut capturing_suffix = false;
+  let mut capture_ok = true;
+
   for ls in s.layers.iter_mut() {
     let layer = &w.layers[l];
+
+    // Fast replay of the entire GPU-only suffix (layers suffix_start..num_layers + final hc_combine).
+    if graph_mode == 2 && l >= suffix_start {
+      if l == suffix_start {
+        let sex = s.suffix_exec;
+        if !is_null_mut(sex) {
+          let _r = unsafe { cudaGraphLaunch(sex, gstream) };
+        }
+        pending_combine = false;
+      }
+      l = l + 1;
+      continue;
+    }
+
+    // Fast replay of a CPU-MoE layer's pre-MoE and shared-expert CUDA graphs.
+    if graph_mode == 2 && layer.cpu_moe && l < suffix_start {
+      if w.ple.present && l == c.ple_layer_idx {
+        ple_upload_host_into(&mut s.ple_emb, s.ple_host, w, &s.ple_rows, &s.e4m3_lut);
+      }
+      let pex = s.pre_execs.get(l);
+      let _r1 = unsafe { cudaGraphLaunch(pex, gstream) };
+      let _d2h = unsafe {
+        vx_plugin_transfer_device_to_host(s.pack_d2h.as_mut_ptr(), s.packed_host, pack_bytes, 0u32)
+      };
+      let shex = s.shared_execs.get(l);
+      let _r2 = unsafe { cudaGraphLaunch(shex, gstream) };
+      dispatch_cpu_moe_one_tok(pool, layer, &mut s.block_out, &s.x, s.packed_host as *const f32, s.routed_host, k_exp, inter, hidden, c.num_experts, gstream);
+      let _h2d = unsafe {
+        cudaMemcpyAsync(s.routed_gpu.as_mut_ptr(), s.routed_host as *const f32, out_bytes, 1, gstream)
+      };
+      add_f32_gpu(&mut s.block_out, &s.routed_gpu, hidden);
+      pending_combine = true;
+      l = l + 1;
+      continue;
+    }
+
+    // Begin capturing the GPU-only suffix at l == suffix_start on graph_mode == 1.
+    if graph_mode == 1 && l == suffix_start {
+      let rc = unsafe { cudaStreamBeginCapture(gstream, 1) };
+      if rc == 0 {
+        capturing_suffix = true;
+      } else {
+        capture_ok = false;
+      }
+    }
+
+    // Capture path for a CPU-MoE layer on graph_mode == 1.
+    if graph_mode == 1 && layer.cpu_moe && l < suffix_start {
+      if w.ple.present && l == c.ple_layer_idx {
+        ple_upload_host_into(&mut s.ple_emb, s.ple_host, w, &s.ple_rows, &s.e4m3_lut);
+      }
+      let rc_pre = unsafe { cudaStreamBeginCapture(gstream, 1) };
+      if w.ple.present && l == c.ple_layer_idx {
+        if pending_combine {
+          hc_combine(&mut s.res_hc, &s.block_out, &s.hc_inject, hc, hidden);
+          pending_combine = false;
+        }
+        matvec(&mut s.ple_k, &w.ple.key_proj, &s.ple_emb, hc_dim, c.ple_embed_dim);
+        matvec(&mut s.ple_v, &w.ple.value_proj, &s.ple_emb, hidden, c.ple_embed_dim);
+        grouped_rms_norm_f32(&mut s.ple_kn, &s.ple_k, &w.ple.norm_key, hc, hidden, eps);
+        grouped_rms_norm_f32(&mut s.ple_qn, &s.res_hc, &w.ple.norm_query, hc, hidden, eps);
+        ple_gate_streams(&mut s.ple_gated, &mut s.group_scales, &s.ple_kn, &s.ple_qn, &s.ple_v, hc, hidden);
+        grouped_rms_norm_f32(&mut s.ple_conv_in, &s.ple_gated, &w.ple.norm_conv, hc, hidden, eps);
+        ple_dilated_conv_add(&mut s.res_hc, &mut s.ple_conv_state, &s.ple_gated, &s.ple_conv_in, &w.ple.conv, hc_dim, c.ple_conv_kernel_size, c.ple_ngram_size);
+      }
+      hc_mix(&mut s.x, &mut s.hc_inject, &mut s.hc_xn, &mut s.hc_lo, &mut s.hc_up, &mut s.res_hc, &s.block_out, &layer.attn_hc, hc, lr, hidden, eps, true, pending_combine);
+      if layer.full_attention {
+        matvec(&mut s.proj, &layer.qkv, &s.x, qkv_rows, hidden);
+        if s.kv_q4 {
+          let st = unsafe { vx_cuda_get_stream() };
+          unsafe {
+            vx_q4kv_norm_rope_store(
+            s.q.as_mut_ptr(),
+            ls.k_q4_codes.as_mut_ptr(),
+            ls.k_q4_scales.as_mut_ptr(),
+            ls.v_q4_codes.as_mut_ptr(),
+            ls.v_q4_scales.as_mut_ptr(),
+            s.proj.as_ptr(),
+            layer.q_norm.as_ptr(),
+            layer.k_norm.as_ptr(),
+            s.cos.as_ptr(),
+            s.sin.as_ptr(),
+            s.pos_gpu.as_ptr(),
+            1,
+            0,
+            1,
+            c.num_q_heads,
+            c.num_kv_heads,
+            c.rotary_dim,
+            s.cos.extent(1),
+            0,
+            eps,
+            st
+            );
+          }
+          matvec(&mut s.idx_qk, &layer.idx_qk, &s.x, idx_qk_rows, hidden);
+          qsa_update_and_q_dyn(&mut s.idx_q, &mut ls.idx_tail, &mut ls.idx_pooled_k, &s.idx_qk, &layer.idx_q_norm, &layer.idx_k_norm, &s.cos, &s.sin, &s.pos_gpu, c.indexer_n_heads, c.rotary_dim, cr, eps);
+          unsafe {
+            vx_q4kv_decode_attn(
+            s.y.as_mut_ptr(),
+            s.parts.as_mut_ptr(),
+            s.q.as_ptr(),
+            ls.k_q4_codes.as_ptr(),
+            ls.k_q4_scales.as_ptr(),
+            ls.v_q4_codes.as_ptr(),
+            ls.v_q4_scales.as_ptr(),
+            s.proj.as_ptr(),
+            s.pos_gpu.as_ptr(),
+            s.idx_tokens.as_ptr(),
+            1,
+            0,
+            c.num_q_heads,
+            c.num_kv_heads,
+            0.0625,
+            st
+            );
+          }
+        } else {
+          gated_norm_rope_and_store_dyn(&mut s.q, &mut ls.k, &mut ls.v, &s.proj, &layer.q_norm, &layer.k_norm, &s.cos, &s.sin, &s.pos_gpu, c.num_q_heads, c.num_kv_heads, c.rotary_dim, eps);
+          matvec(&mut s.idx_qk, &layer.idx_qk, &s.x, idx_qk_rows, hidden);
+          qsa_update_and_q_dyn(&mut s.idx_q, &mut ls.idx_tail, &mut ls.idx_pooled_k, &s.idx_qk, &layer.idx_q_norm, &layer.idx_k_norm, &s.cos, &s.sin, &s.pos_gpu, c.indexer_n_heads, c.rotary_dim, cr, eps);
+          gated_attention_dyn(&mut s.y, &mut s.parts, &s.q, &ls.k, &ls.v, &s.proj, &s.pos_gpu, c.num_q_heads, c.num_kv_heads);
+        }
+        matvec(&mut s.block_out, &layer.attn_out, &s.y, hidden, c.num_q_heads * 256);
+      } else {
+        matvec(&mut s.proj, &layer.linear_in, &s.x, a_at + vh, hidden);
+        deltanet_step_sigmoid(&mut s.y, &mut ls.conv, &mut ls.s, &mut s.dn, &s.proj, &layer.conv, &layer.neg_a, &layer.dt_bias, &layer.linear_norm, z_at, b_at, a_at, kh, vh, eps);
+        matvec(&mut s.block_out, &layer.linear_out, &s.y, hidden, vh * 128);
+      }
+      hc_mix(&mut s.x, &mut s.hc_inject, &mut s.hc_xn, &mut s.hc_lo, &mut s.hc_up, &mut s.res_hc, &s.block_out, &layer.mlp_hc, hc, lr, hidden, eps, true, true);
+      nn_matvec(&mut s.experts.router_logits, &layer.router, &s.x, c.num_experts + 1, hidden);
+      nn_top_k(&mut s.experts.ids, &mut s.experts.weights, &s.experts.router_logits, c.num_experts, k_exp);
+      pack_cpu_moe_input(&mut s.pack_d2h, &s.x, &s.experts.ids, &s.experts.weights, hidden, k_exp);
+      if rc_pre == 0 {
+        let pex = end_capture_and_instantiate(gstream);
+        if !is_null_mut(pex) {
+          s.pre_execs.set(l, pex);
+          let _l1 = unsafe { cudaGraphLaunch(pex, gstream) };
+        } else {
+          capture_ok = false;
+        }
+      } else {
+        capture_ok = false;
+      }
+
+      let _d2h = unsafe {
+        vx_plugin_transfer_device_to_host(s.pack_d2h.as_mut_ptr(), s.packed_host, pack_bytes, 0u32)
+      };
+
+      let rc_sh = unsafe { cudaStreamBeginCapture(gstream, 1) };
+      run_shared_expert_gpu(&mut s.block_out, &s.x, &s.experts.router_logits, &mut s.shared_weight, &mut s.shared_mlp, &s.shared_id, layer, shared, hidden, c.num_experts);
+      if rc_sh == 0 {
+        let shex = end_capture_and_instantiate(gstream);
+        if !is_null_mut(shex) {
+          s.shared_execs.set(l, shex);
+          let _l2 = unsafe { cudaGraphLaunch(shex, gstream) };
+        } else {
+          capture_ok = false;
+        }
+      } else {
+        capture_ok = false;
+      }
+
+      dispatch_cpu_moe_one_tok(pool, layer, &mut s.block_out, &s.x, s.packed_host as *const f32, s.routed_host, k_exp, inter, hidden, c.num_experts, gstream);
+      let _h2d = unsafe {
+        cudaMemcpyAsync(s.routed_gpu.as_mut_ptr(), s.routed_host as *const f32, out_bytes, 1, gstream)
+      };
+      add_f32_gpu(&mut s.block_out, &s.routed_gpu, hidden);
+      pending_combine = true;
+      l = l + 1;
+      continue;
+    }
+
+    // Eager path (used on token 0 warmup, inside suffix capture, when pos >= 2048, or when graph is disabled).
     if w.ple.present && l == c.ple_layer_idx {
+      if pending_combine {
+        hc_combine(&mut s.res_hc, &s.block_out, &s.hc_inject, hc, hidden);
+        pending_combine = false;
+      }
+      ple_upload_host_into(&mut s.ple_emb, s.ple_host, w, &s.ple_rows, &s.e4m3_lut);
       matvec(&mut s.ple_k, &w.ple.key_proj, &s.ple_emb, hc_dim, c.ple_embed_dim);
       matvec(&mut s.ple_v, &w.ple.value_proj, &s.ple_emb, hidden, c.ple_embed_dim);
-      grouped_rms_norm_f32(&mut s.ple_kn, &mut s.group_scales, &s.ple_k, &w.ple.norm_key, hc, hidden, eps);
-      grouped_rms_norm_f32(&mut s.ple_qn, &mut s.group_scales, &s.res_hc, &w.ple.norm_query, hc, hidden, eps);
+      grouped_rms_norm_f32(&mut s.ple_kn, &s.ple_k, &w.ple.norm_key, hc, hidden, eps);
+      grouped_rms_norm_f32(&mut s.ple_qn, &s.res_hc, &w.ple.norm_query, hc, hidden, eps);
       ple_gate_streams(&mut s.ple_gated, &mut s.group_scales, &s.ple_kn, &s.ple_qn, &s.ple_v, hc, hidden);
-      grouped_rms_norm_f32(&mut s.ple_conv_in, &mut s.group_scales, &s.ple_gated, &w.ple.norm_conv, hc, hidden, eps);
+      grouped_rms_norm_f32(&mut s.ple_conv_in, &s.ple_gated, &w.ple.norm_conv, hc, hidden, eps);
       ple_dilated_conv_add(&mut s.res_hc, &mut s.ple_conv_state, &s.ple_gated, &s.ple_conv_in, &w.ple.conv, hc_dim, c.ple_conv_kernel_size, c.ple_ngram_size);
     }
 
-    hc_mix(&mut s.x, &mut s.hc_inject, &mut s.group_scales, &mut s.hc_xn, &mut s.hc_lo, &mut s.hc_up, &s.res_hc, &layer.attn_hc, hc, lr, hidden, eps, true);
+    hc_mix(&mut s.x, &mut s.hc_inject, &mut s.hc_xn, &mut s.hc_lo, &mut s.hc_up, &mut s.res_hc, &s.block_out, &layer.attn_hc, hc, lr, hidden, eps, true, pending_combine);
     if layer.full_attention {
       matvec(&mut s.proj, &layer.qkv, &s.x, qkv_rows, hidden);
-      gated_norm_rope_and_store(&mut s.q, &mut ls.k, &mut ls.v, &s.proj, &layer.q_norm, &layer.k_norm, &s.cos, &s.sin, pos, c.num_q_heads, c.num_kv_heads, c.rotary_dim, eps);
-      matvec(&mut s.idx_qk, &layer.idx_qk, &s.x, idx_qk_rows, hidden);
-      qsa_update_and_q(&mut s.idx_q, &mut ls.idx_tail, &mut ls.idx_pooled_k, &s.idx_qk, &layer.idx_q_norm, &layer.idx_k_norm, &s.cos, &s.sin, pos, c.indexer_n_heads, c.rotary_dim, cr, eps);
-      let complete_groups = (pos + 1) / cr;
-      if complete_groups <= group_budget {
-        gated_attention(&mut s.y, &mut s.parts, &s.q, &ls.k, &ls.v, &s.proj, pos, c.num_q_heads, c.num_kv_heads);
+      if use_dyn {
+        if s.kv_q4 {
+          let st = unsafe { vx_cuda_get_stream() };
+          unsafe {
+            vx_q4kv_norm_rope_store(
+            s.q.as_mut_ptr(),
+            ls.k_q4_codes.as_mut_ptr(),
+            ls.k_q4_scales.as_mut_ptr(),
+            ls.v_q4_codes.as_mut_ptr(),
+            ls.v_q4_scales.as_mut_ptr(),
+            s.proj.as_ptr(),
+            layer.q_norm.as_ptr(),
+            layer.k_norm.as_ptr(),
+            s.cos.as_ptr(),
+            s.sin.as_ptr(),
+            s.pos_gpu.as_ptr(),
+            1,
+            0,
+            1,
+            c.num_q_heads,
+            c.num_kv_heads,
+            c.rotary_dim,
+            s.cos.extent(1),
+            0,
+            eps,
+            st
+            );
+          }
+          matvec(&mut s.idx_qk, &layer.idx_qk, &s.x, idx_qk_rows, hidden);
+          qsa_update_and_q_dyn(&mut s.idx_q, &mut ls.idx_tail, &mut ls.idx_pooled_k, &s.idx_qk, &layer.idx_q_norm, &layer.idx_k_norm, &s.cos, &s.sin, &s.pos_gpu, c.indexer_n_heads, c.rotary_dim, cr, eps);
+          unsafe {
+            vx_q4kv_decode_attn(
+            s.y.as_mut_ptr(),
+            s.parts.as_mut_ptr(),
+            s.q.as_ptr(),
+            ls.k_q4_codes.as_ptr(),
+            ls.k_q4_scales.as_ptr(),
+            ls.v_q4_codes.as_ptr(),
+            ls.v_q4_scales.as_ptr(),
+            s.proj.as_ptr(),
+            s.pos_gpu.as_ptr(),
+            s.idx_tokens.as_ptr(),
+            1,
+            0,
+            c.num_q_heads,
+            c.num_kv_heads,
+            0.0625,
+            st
+            );
+          }
+        } else {
+          gated_norm_rope_and_store_dyn(&mut s.q, &mut ls.k, &mut ls.v, &s.proj, &layer.q_norm, &layer.k_norm, &s.cos, &s.sin, &s.pos_gpu, c.num_q_heads, c.num_kv_heads, c.rotary_dim, eps);
+          matvec(&mut s.idx_qk, &layer.idx_qk, &s.x, idx_qk_rows, hidden);
+          qsa_update_and_q_dyn(&mut s.idx_q, &mut ls.idx_tail, &mut ls.idx_pooled_k, &s.idx_qk, &layer.idx_q_norm, &layer.idx_k_norm, &s.cos, &s.sin, &s.pos_gpu, c.indexer_n_heads, c.rotary_dim, cr, eps);
+          gated_attention_dyn(&mut s.y, &mut s.parts, &s.q, &ls.k, &ls.v, &s.proj, &s.pos_gpu, c.num_q_heads, c.num_kv_heads);
+        }
       } else {
-        qsa_score_groups(&mut s.idx_scores, &s.idx_q, &ls.idx_pooled_k, complete_groups, c.indexer_n_heads);
-        set_i32_0(&mut s.idx_lengths, complete_groups);
-        nn_top_k_long(&mut s.idx_top_groups, &s.idx_scores, &s.idx_starts, &s.idx_lengths, 1, group_budget);
-        qsa_expand_indices(&mut s.idx_tokens, &s.idx_top_groups, group_budget, cr, pos);
-        let n_sel = group_budget * cr + (pos + 1 - complete_groups * cr);
-        gated_attention_sparse(&mut s.y, &mut s.parts, &s.q, &ls.k, &ls.v, &s.proj, &s.idx_tokens, n_sel, c.num_q_heads, c.num_kv_heads);
+        if s.kv_q4 {
+          let st = unsafe { vx_cuda_get_stream() };
+          unsafe {
+            vx_q4kv_norm_rope_store(
+            s.q.as_mut_ptr(),
+            ls.k_q4_codes.as_mut_ptr(),
+            ls.k_q4_scales.as_mut_ptr(),
+            ls.v_q4_codes.as_mut_ptr(),
+            ls.v_q4_scales.as_mut_ptr(),
+            s.proj.as_ptr(),
+            layer.q_norm.as_ptr(),
+            layer.k_norm.as_ptr(),
+            s.cos.as_ptr(),
+            s.sin.as_ptr(),
+            s.pos_gpu.as_ptr(),
+            0,
+            pos,
+            1,
+            c.num_q_heads,
+            c.num_kv_heads,
+            c.rotary_dim,
+            s.cos.extent(1),
+            0,
+            eps,
+            st
+            );
+          }
+        } else {
+          gated_norm_rope_and_store(&mut s.q, &mut ls.k, &mut ls.v, &s.proj, &layer.q_norm, &layer.k_norm, &s.cos, &s.sin, pos, c.num_q_heads, c.num_kv_heads, c.rotary_dim, eps);
+        }
+        matvec(&mut s.idx_qk, &layer.idx_qk, &s.x, idx_qk_rows, hidden);
+        qsa_update_and_q(&mut s.idx_q, &mut ls.idx_tail, &mut ls.idx_pooled_k, &s.idx_qk, &layer.idx_q_norm, &layer.idx_k_norm, &s.cos, &s.sin, pos, c.indexer_n_heads, c.rotary_dim, cr, eps);
+        if complete_groups <= group_budget {
+          if s.kv_q4 {
+            let st = unsafe { vx_cuda_get_stream() };
+            unsafe {
+              vx_q4kv_decode_attn(
+              s.y.as_mut_ptr(),
+              s.parts.as_mut_ptr(),
+              s.q.as_ptr(),
+              ls.k_q4_codes.as_ptr(),
+              ls.k_q4_scales.as_ptr(),
+              ls.v_q4_codes.as_ptr(),
+              ls.v_q4_scales.as_ptr(),
+              s.proj.as_ptr(),
+              s.pos_gpu.as_ptr(),
+              s.idx_tokens.as_ptr(),
+              0,
+              pos,
+              c.num_q_heads,
+              c.num_kv_heads,
+              0.0625,
+              st
+              );
+            }
+          } else {
+            gated_attention(&mut s.y, &mut s.parts, &s.q, &ls.k, &ls.v, &s.proj, pos, c.num_q_heads, c.num_kv_heads);
+          }
+        } else {
+          qsa_score_groups(&mut s.idx_scores, &s.idx_q, &ls.idx_pooled_k, complete_groups, c.indexer_n_heads);
+          set_i32_0(&mut s.idx_lengths, complete_groups);
+          nn_top_k_long(&mut s.idx_top_groups, &s.idx_scores, &s.idx_starts, &s.idx_lengths, 1, group_budget);
+          qsa_expand_indices(&mut s.idx_tokens, &s.idx_top_groups, group_budget, cr, pos);
+          let n_sel = group_budget * cr + (pos + 1 - complete_groups * cr);
+          if s.kv_q4 {
+            let st = unsafe { vx_cuda_get_stream() };
+            unsafe {
+              vx_q4kv_decode_attn(
+              s.y.as_mut_ptr(),
+              s.parts.as_mut_ptr(),
+              s.q.as_ptr(),
+              ls.k_q4_codes.as_ptr(),
+              ls.k_q4_scales.as_ptr(),
+              ls.v_q4_codes.as_ptr(),
+              ls.v_q4_scales.as_ptr(),
+              s.proj.as_ptr(),
+              s.pos_gpu.as_ptr(),
+              s.idx_tokens.as_ptr(),
+              2,
+              n_sel,
+              c.num_q_heads,
+              c.num_kv_heads,
+              0.0625,
+              st
+              );
+            }
+          } else {
+            gated_attention_sparse(&mut s.y, &mut s.parts, &s.q, &ls.k, &ls.v, &s.proj, &s.idx_tokens, n_sel, c.num_q_heads, c.num_kv_heads);
+          }
+        }
       }
       matvec(&mut s.block_out, &layer.attn_out, &s.y, hidden, c.num_q_heads * 256);
     } else {
@@ -896,13 +1924,38 @@ pub fn run_qwen4_token(w: &Qwen4Weights, s: &mut Qwen4State, token_id: i32, pos:
       deltanet_step_sigmoid(&mut s.y, &mut ls.conv, &mut ls.s, &mut s.dn, &s.proj, &layer.conv, &layer.neg_a, &layer.dt_bias, &layer.linear_norm, z_at, b_at, a_at, kh, vh, eps);
       matvec(&mut s.block_out, &layer.linear_out, &s.y, hidden, vh * 128);
     }
-    hc_combine(&mut s.res_hc, &s.block_out, &s.hc_inject, hc, hidden);
 
-    hc_mix(&mut s.x, &mut s.hc_inject, &mut s.group_scales, &mut s.hc_xn, &mut s.hc_lo, &mut s.hc_up, &s.res_hc, &layer.mlp_hc, hc, lr, hidden, eps, true);
-    moe_qwen4(&mut s.experts, &mut s.block_out, &s.x, &mut s.shared_weight, &mut s.shared_mlp, &s.shared_id, layer, c);
-    hc_combine(&mut s.res_hc, &s.block_out, &s.hc_inject, hc, hidden);
+    hc_mix(&mut s.x, &mut s.hc_inject, &mut s.hc_xn, &mut s.hc_lo, &mut s.hc_up, &mut s.res_hc, &s.block_out, &layer.mlp_hc, hc, lr, hidden, eps, true, true);
+    moe_qwen4(&mut s.experts, &mut s.block_out, &s.x, &mut s.shared_weight, &mut s.shared_mlp, &s.shared_id, &mut s.pack_d2h, &mut s.routed_gpu, s.packed_host, s.routed_host, pool, layer, c);
+    pending_combine = true;
 
     l = l + 1;
+  }
+
+  if pending_combine {
+    hc_combine(&mut s.res_hc, &s.block_out, &s.hc_inject, hc, hidden);
+  }
+  if capturing_suffix {
+    let sex = end_capture_and_instantiate(gstream);
+    if !is_null_mut(sex) {
+      s.suffix_exec = sex;
+      let _lsuf = unsafe { cudaGraphLaunch(sex, gstream) };
+    } else {
+      capture_ok = false;
+    }
+  }
+  if use_dyn {
+    if graph_mode == 0 {
+      s.graph_state = 1;
+    } else if graph_mode == 1 {
+      if capture_ok {
+        s.graph_state = 2;
+      } else {
+        s.graph_enabled = false;
+        s.graph_state = 0;
+      }
+    }
+    unsafe { vx_cuda_set_stream(null_p); }
   }
   return;
 }
@@ -914,7 +1967,7 @@ pub fn predict_qwen4(
   next: &mut Tensor<i32, [?], Memory::HBM>
 ) -> void {
   let c = &w.config;
-  hc_mix(&mut s.x, &mut s.hc_inject, &mut s.group_scales, &mut s.hc_xn, &mut s.hc_lo, &mut s.hc_up, &s.res_hc, &w.final_hc, c.hc_count, c.hc_lowrank, c.hidden_size, c.rms_norm_eps as f32, false);
+  hc_mix(&mut s.x, &mut s.hc_inject, &mut s.hc_xn, &mut s.hc_lo, &mut s.hc_up, &mut s.res_hc, &s.block_out, &w.final_hc, c.hc_count, c.hc_lowrank, c.hidden_size, c.rms_norm_eps as f32, false, false);
   matvec(&mut s.logits, &w.lm_head, &s.x, c.vocab_size, c.hidden_size);
   nn_argmax(next, &s.logits, c.vocab_size);
   return;

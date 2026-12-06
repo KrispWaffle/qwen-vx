@@ -2,13 +2,13 @@
 
 Inference for **Qwen** models written in [Vx](https://github.com/vx-lang/Vx), using `std::nn` GPU kernels and an in-Vx tokenizer.
 
-This is a fork of [`vx-lang/qwen-vx`](https://github.com/vx-lang/qwen-vx) adding portable **NVIDIA CUDA** support and the newer **Qwen4 / Qwen3.8-Flash-Next** (`qwen4_exp`) architectures, while preserving upstream Apple Silicon models and tooling.
+This is a fork of [`vx-lang/qwen-vx`](https://github.com/vx-lang/qwen-vx) adding portable **NVIDIA CUDA** support and the newer **Qwen4 / Qwen3.8-Flash-Next** (`qwen4_moe` / `qwen4_exp`) architectures, while preserving upstream Apple Silicon models and tooling.
 
 ## Supported Models
 
 | Model | Architecture | Formats | GPU VRAM | Host RAM (mmap) | Hardware |
 | --- | --- | --- | --- | --- | --- |
-| **Qwen4-35B-A3B** | `qwen4_exp` (40L, Hyper-Connections `hc_count=4`, DeltaNet + QSA, PLE) | Native FP8-MoE, BF16 | ~38 GB (FP8-MoE) | ~20.5 GB (PLE) | NVIDIA CUDA (tested on H100 80 GB, RTX 5070) |
+| **Qwen4-35B-A3B** | `qwen4_moe` (40L, Hyper-Connections `hc_count=4`, DeltaNet + QSA, PLE) | Native FP8-MoE, BF16 | ~38 GB (FP8-MoE) | ~20.5 GB (PLE) | NVIDIA CUDA (tested on H100 80 GB, RTX 5070) |
 | **Qwen3.8-Flash-Next** | `qwen4_exp` (48L, 512 experts top-10, 3:1 DeltaNet + QSA, PLE) | `Q4_0` + 6-bit `lm_head`, FP8-MoE, BF16 | ~67.0 GiB (`Q4_0` + Q6) | ~47.7 GiB / 51.2 GB (FP8 PLE) | Single NVIDIA H100 80 GB (in `Q4_0` + Q6) |
 | **Qwen3.6-35B-A3B** | Hybrid Gated DeltaNet + full attention MoE, MTP | `Q4_0` + 6-bit `lm_head` | ~21 GB unified | — | Apple Silicon (upstream), NVIDIA CUDA |
 | **Qwen3-Coder-30B-A3B** | Sparse MoE | `Q4_0` | — | — | Apple Silicon (upstream), NVIDIA CUDA |
@@ -28,8 +28,8 @@ git clone -b feat/qwen4-h100-support https://github.com/KrispWaffle/Vx.git ~/Vx
 cd ~/Vx && source config.local && cargo build --release -j $(($(nproc) - 2))
 
 # Clone this repo and install Python 3.12+ conversion dependencies
-git clone https://github.com/KrispWaffle/qwen-vx.git ~/qwen-vx
-cd ~/qwen-vx
+git clone https://github.com/KrispWaffle/qwen4-vx.git ~/qwen4-vx
+cd ~/qwen4-vx
 python3 -m venv .venv && . .venv/bin/activate
 pip install -r requirements.txt
 ```
@@ -40,13 +40,23 @@ Compile a standalone `-O2` binary once — the same executable runs any supporte
 
 ```sh
 source ~/Vx/config.local
+
+# Two helper files are not Vx code: CUDA kernels for prefill and AVX-512 code for MoE layers on the CPU.
+# The CPU needs AVX-512. Use sm_90 for an H100 and sm_120 for an RTX 50-series GPU.
+# clang needs the empty header: CUDA 12 and later do not ship it.
+mkdir -p build/inc && touch build/inc/curand_mtgp32_kernel.h
+clang++ -x cuda --cuda-gpu-arch=sm_90 --cuda-path=/usr/local/cuda -Ibuild/inc -O3 \
+    -c src/tc_prefill.cu -o build/tc_prefill.o
+clang -O3 -march=native -ffast-math -fno-finite-math-only -c src/cpu_bf16.c -o build/cpu_bf16.o
+
 ~/Vx/target/release/vxc -O2 -c src/main.vx --package qwen=src --host default \
-    --machine ~/Vx/fleet/h100-sxm.vx -o qwen-h100.o
+    --machine ~/Vx/fleet/h100-sxm.vx -o build/qwen-h100.o
 DISP_DIR=$(dirname "$(find ~/Vx/target/release -name 'libvx_cuda_dispatch.so' | head -n 1)")
-cc qwen-h100.o -L~/Vx/target/release -L"$DISP_DIR" \
-    -lvx_std_core -lvx_cuda_dispatch \
-    -Wl,-rpath,~/Vx/target/release -Wl,-rpath,"$DISP_DIR" \
-    -lm -lpthread -ldl -o qwen-h100
+clang build/qwen-h100.o build/tc_prefill.o build/cpu_bf16.o \
+    -L"$HOME/Vx/target/release" -L"$DISP_DIR" -L/usr/local/cuda/lib64 \
+    -lvx_std_core -lvx_cuda_dispatch -lcudart \
+    -Wl,-rpath,"$HOME/Vx/target/release" -Wl,-rpath,"$DISP_DIR" -Wl,-rpath,/usr/local/cuda/lib64 \
+    -lstdc++ -lm -lpthread -ldl -o qwen-h100
 ```
 
 ### 3. Download, convert, and run a model
@@ -83,6 +93,29 @@ VX_ENABLE_CPU_FALLBACK=0 ./qwen-h100 ~/models/qwen38-flash-q4q6.vxw \
     --chat --prompt "Write a concise Rust program that solves N-Queens." --steps 1024
 ```
 
+#### Qwen4-35B-A3B on a 12 GB GPU (RTX 5070, 262K context)
+
+A 12 GB GPU cannot hold all 40 MoE layers. `--cpu-moe N` keeps `N` of the MoE layers in host RAM. The CPU and the GPU then share the work of those layers. This setup was tested on an RTX 5070 with a Ryzen 7 7800X3D and 32 GB of RAM.
+
+Build the binary as in step 2 with `--cuda-gpu-arch=sm_120`, `rtx-5070.vx` and the name `qwen-rtx5070`. Then convert the weights to `Q4_0` with a 4-bit PLE table, and convert the MTP head:
+
+```sh
+hf download Qwen/Qwen4-35B-A3B-FP8 --local-dir ~/models/Qwen4-35B-A3B-FP8
+python3 scripts/convert.py --q4 --q6-lm-head \
+    ~/models/Qwen4-35B-A3B-FP8 ~/models/qwen4-35b-q4q6.vxw
+clang -O3 -march=native scripts/convert_ple4.c -lm -lpthread -o scripts/convert_ple4
+scripts/convert_ple4 ~/models/qwen4-35b-q4q6.vxw ~/models/qwen4-35b-q4q6-ple4.vxw
+python3 scripts/convert_qwen4_mtp.py ~/models/Qwen4-35B-A3B-FP8 ~/models/qwen4-35b-mtp-q4.vxw
+python3 scripts/convert_tokenizer.py --any-unicode ~/models/Qwen4-35B-A3B-FP8 ~/models/qwen4-35b.vxt
+
+./qwen-rtx5070 ~/models/qwen4-35b-q4q6-ple4.vxw --tokenizer ~/models/qwen4-35b.vxt \
+    --context 262144 --kv-q4 --cpu-moe 22 \
+    --mtp-weights ~/models/qwen4-35b-mtp-q4.vxw --mtp 1 \
+    --chat --prompt "Write a concise C++ function that reverses a UTF-8 string." --steps 512
+```
+
+`web/server.py` serves a local chat page that uses the same binary: `python3 web/server.py --kv-q4`, then open `http://127.0.0.1:8772`.
+
 ---
 
 ## CLI Options
@@ -96,6 +129,10 @@ VX_ENABLE_CPU_FALLBACK=0 ./qwen-h100 ~/models/qwen38-flash-q4q6.vxw \
 | `--ignore-eos` | Keeps generating for all `--steps` tokens instead of stopping at end-of-reply. |
 | `--tokens IDS`, `--lines` | Prompt as comma-separated token IDs, and output in `scripts/reference.py` format. |
 | `--session` | Keeps the model and KV cache alive across turns for `scripts/chat.py`. |
+| `--context N` | *(Qwen4)* The most tokens that the KV cache holds. |
+| `--kv-q4` | *(Qwen4)* Stores the KV cache as 4-bit codes, which fits a 262K context in 12 GB. |
+| `--cpu-moe N`, `--threads T` | *(Qwen4)* Keeps `N` of the MoE layers in host RAM and uses `T` CPU threads for them. |
+| `--mtp-weights FILE` | *(Qwen4)* The MTP head from `scripts/convert_qwen4_mtp.py`. With it, `--mtp K` drafts up to `K` tokens. |
 | `--mtp K[,L]` | *(Qwen3.6)* Drafts tokens with the MTP layer: up to `K` while most drafts match, up to `L` when nearly all match. |
 | `--draft D[,M]` | *(Qwen3.6)* Drafts up to `D` tokens from context matches (with `--mtp`, requires a match of at least `M` tokens, default `16`). |
 

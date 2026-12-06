@@ -92,6 +92,211 @@ pub fn gated_norm_rope_and_store(
   return;
 }
 
+/// Dynamic-position variant of `gated_norm_rope_and_store` that reads `pos = pos_buf[0]` on GPU
+/// so full-attention layers can be captured into a reusable CUDA graph.
+pub fn gated_norm_rope_and_store_dyn(
+  q_out: &mut Tensor<f32, [?, ?], Memory::HBM>,
+  k_cache: &mut Tensor<f16, [?, ?, ?], Memory::HBM>,
+  v_cache: &mut Tensor<f16, [?, ?, ?], Memory::HBM>,
+  qkvg: &Tensor<f32, [?], Memory::HBM>,
+  q_norm: &Tensor<f32, [?], Memory::HBM>,
+  k_norm: &Tensor<f32, [?], Memory::HBM>,
+  cos: &Tensor<f32, [?, ?], Memory::HBM>,
+  sin: &Tensor<f32, [?, ?], Memory::HBM>,
+  pos_buf: &Tensor<i32, [?], Memory::HBM>,
+  q_heads: i32,
+  kv_heads: i32,
+  rot: i32,
+  eps: f32
+) -> void {
+  let half = rot / 2;
+  spawn on(Topology::Device) {
+    for h in 0..q_heads + kv_heads across blocks {
+      let mut x = unsafe { Tensor<f32, [256], Memory::SMEM>::uninit() };
+      let mut part = unsafe { Tensor<f32, [256], Memory::SMEM>::uninit() };
+      for i in 0..256 across lanes {
+        let a = qkvg[h * 256 + i];
+        x[i] = a;
+        part[i] = a * a;
+      }
+      let ss = lanes::sum(&part, 256);
+      let inv = 1.0 / (ss / 256.0 + eps).sqrt();
+      let pos = pos_buf[0];
+      for i in 0..256 across lanes {
+        let mut w = q_norm[i];
+        if h >= q_heads {
+          w = k_norm[i];
+        }
+        let a = x[i] * inv * w;
+        let mut r = a;
+        if i < rot {
+          let mut j = i;
+          let mut sign : f32 = -1.0;
+          let mut partner = i + half;
+          if i >= half {
+            j = i - half;
+            sign = 1.0;
+            partner = i - half;
+          }
+          let mut wp = q_norm[partner];
+          if h >= q_heads {
+            wp = k_norm[partner];
+          }
+          let b = x[partner] * inv * wp;
+          r = a * cos[pos][j] + sign * b * sin[pos][j];
+        }
+        if h < q_heads {
+          q_out[h][i] = r;
+        } else {
+          k_cache[pos][h - q_heads][i] = r as f16;
+          v_cache[pos][h - q_heads][i] = qkvg[(q_heads + kv_heads + h - q_heads) * 256 + i] as f16;
+        }
+      }
+    }
+  }
+  return;
+}
+
+/// Dynamic-position variant of `gated_attention` with fixed `nwg = 32` (exact for `pos < 2048`),
+/// enabling static-grid CUDA graph capture across decoding positions.
+pub fn gated_attention_dyn(
+  y: &mut Tensor<f32, [?], Memory::HBM>,
+  part: &mut Tensor<f32, [?, ?, ?], Memory::HBM>,
+  q: &Tensor<f32, [?, ?], Memory::HBM>,
+  k_cache: &Tensor<f16, [?, ?, ?], Memory::HBM>,
+  v_cache: &Tensor<f16, [?, ?, ?], Memory::HBM>,
+  qkvg: &Tensor<f32, [?], Memory::HBM>,
+  pos_buf: &Tensor<i32, [?], Memory::HBM>,
+  q_heads: i32,
+  kv_heads: i32
+) -> void {
+  gated_attention_parts_dyn(part, q, k_cache, v_cache, pos_buf, q_heads, q_heads / kv_heads, 32, 0.0625);
+  gated_attention_merge(y, part, qkvg, 32, q_heads, (q_heads + 2 * kv_heads) * 256);
+  return;
+}
+
+fn gated_attention_parts_dyn(
+  part: &mut Tensor<f32, [?, ?, ?], Memory::HBM>,
+  q: &Tensor<f32, [?, ?], Memory::HBM>,
+  k_cache: &Tensor<f16, [?, ?, ?], Memory::HBM>,
+  v_cache: &Tensor<f16, [?, ?, ?], Memory::HBM>,
+  pos_buf: &Tensor<i32, [?], Memory::HBM>,
+  q_heads: i32,
+  group: i32,
+  nwg: i32,
+  scale: f32
+) -> void {
+  spawn on(Topology::Device) {
+    for h in 0..q_heads across blocks {
+      for w in 0..nwg across blocks {
+        let mut stats = unsafe { Tensor<f32, [1, 2], Memory::SMEM>::uninit() };
+        for s in 0..1 across subgroups {
+          for l in 0..32 across lanes(32) {
+            let pos = pos_buf[0];
+            let g = h / group;
+            let d = 8 * l;
+            let q0 = q[h][d] * scale;
+            let q1 = q[h][d + 1] * scale;
+            let q2 = q[h][d + 2] * scale;
+            let q3 = q[h][d + 3] * scale;
+            let q4 = q[h][d + 4] * scale;
+            let q5 = q[h][d + 5] * scale;
+            let q6 = q[h][d + 6] * scale;
+            let q7 = q[h][d + 7] * scale;
+            let mut big : f32 = -3.0e38;
+            let mut total : f32 = 0.0;
+            let mut o0 : f32 = 0.0;
+            let mut o1 : f32 = 0.0;
+            let mut o2 : f32 = 0.0;
+            let mut o3 : f32 = 0.0;
+            let mut o4 : f32 = 0.0;
+            let mut o5 : f32 = 0.0;
+            let mut o6 : f32 = 0.0;
+            let mut o7 : f32 = 0.0;
+            let chunks = (pos + 32) / 32;
+            let mut c = w;
+            while c < chunks {
+              let r0 = c * 32;
+              let mut mine : f32 = -3.0e38;
+              for r in 0..32 {
+                let row = r0 + r;
+                let mut kept = row;
+                if row > pos {
+                  kept = pos;
+                }
+                let k0 = half4_at(k_cache, kept, g, d, 0);
+                let k1 = half4_at(k_cache, kept, g, d, 1);
+                let k2 = half4_at(k_cache, kept, g, d, 2);
+                let k3 = half4_at(k_cache, kept, g, d, 3);
+                let k4 = half4_at(k_cache, kept, g, d + 4, 0);
+                let k5 = half4_at(k_cache, kept, g, d + 4, 1);
+                let k6 = half4_at(k_cache, kept, g, d + 4, 2);
+                let k7 = half4_at(k_cache, kept, g, d + 4, 3);
+                let mut score = simd_sum(((k0 * q0 + k1 * q1) + (k2 * q2 + k3 * q3)) + ((k4 * q4 + k5 * q5) + (k6 * q6 + k7 * q7)));
+                if row > pos {
+                  score = -3.0e38;
+                }
+                if r == l {
+                  mine = score;
+                }
+              }
+              let top = big.max(simd_max(mine));
+              let shrink = (big - top).fast_exp();
+              let p = (mine - top).fast_exp();
+              total = total * shrink + simd_sum(p);
+              o0 = o0 * shrink;
+              o1 = o1 * shrink;
+              o2 = o2 * shrink;
+              o3 = o3 * shrink;
+              o4 = o4 * shrink;
+              o5 = o5 * shrink;
+              o6 = o6 * shrink;
+              o7 = o7 * shrink;
+              for r in 0..32 {
+                let row = r0 + r;
+                let mut kept = row;
+                if row > pos {
+                  kept = pos;
+                }
+                let pr = simd_value(p, r);
+                o0 = o0 + half4_at(v_cache, kept, g, d, 0) * pr;
+                o1 = o1 + half4_at(v_cache, kept, g, d, 1) * pr;
+                o2 = o2 + half4_at(v_cache, kept, g, d, 2) * pr;
+                o3 = o3 + half4_at(v_cache, kept, g, d, 3) * pr;
+                o4 = o4 + half4_at(v_cache, kept, g, d + 4, 0) * pr;
+                o5 = o5 + half4_at(v_cache, kept, g, d + 4, 1) * pr;
+                o6 = o6 + half4_at(v_cache, kept, g, d + 4, 2) * pr;
+                o7 = o7 + half4_at(v_cache, kept, g, d + 4, 3) * pr;
+              }
+              big = top;
+              c = c + nwg;
+            }
+            part[h][w][d] = o0;
+            part[h][w][d + 1] = o1;
+            part[h][w][d + 2] = o2;
+            part[h][w][d + 3] = o3;
+            part[h][w][d + 4] = o4;
+            part[h][w][d + 5] = o5;
+            part[h][w][d + 6] = o6;
+            part[h][w][d + 7] = o7;
+            if l < 2 {
+              let mut x = big;
+              if l == 1 {
+                x = total;
+              }
+              stats[s][l] = x;
+            }
+          }
+          for l in 0..2 across lanes(32) {
+            part[h][w][256 + l] = stats[s][l];
+          }
+        }
+      }
+    }
+  }
+  return;
+}
+
 /// The attention of the token at position `pos`, times sigmoid(gate): y[h * 256 + d] for each head
 /// h of q. `part` is scratch space from `gated_attention_scratch`.
 pub fn gated_attention(

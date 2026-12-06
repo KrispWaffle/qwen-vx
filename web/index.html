@@ -1,0 +1,794 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<title>Qwen4 · Vx Chat</title>
+<style>
+  :root {
+    --bg: #0d0f13;
+    --surface: #151821;
+    --surface-2: #1c202c;
+    --border: #272c3a;
+    --text: #e8ecf3;
+    --muted: #8b95a7;
+    --accent: #5b8cff;
+    --accent-dim: rgba(91, 140, 255, 0.14);
+    --green: #38c976;
+    --amber: #f5b642;
+    --red: #f26464;
+    --code-bg: #0a0c10;
+    --radius: 12px;
+    --font: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
+    --mono: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    height: 100%;
+    height: 100dvh;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--font);
+    font-size: 15px;
+    line-height: 1.55;
+    -webkit-font-smoothing: antialiased;
+  }
+  .app {
+    display: flex;
+    flex-direction: column;
+    height: 100%;
+    max-width: 900px;
+    margin: 0 auto;
+  }
+  header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 12px 16px;
+    border-bottom: 1px solid var(--border);
+    flex-wrap: wrap;
+    background: var(--bg);
+    position: sticky;
+    top: 0;
+    z-index: 10;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+  }
+  .logo {
+    width: 28px;
+    height: 28px;
+    border-radius: 8px;
+    background: linear-gradient(135deg, #5b8cff, #8a5bff);
+    display: grid;
+    place-items: center;
+    font-weight: 700;
+    font-size: 13px;
+    color: #fff;
+    flex-shrink: 0;
+  }
+  .title-wrap { min-width: 0; }
+  .title { font-size: 15px; font-weight: 650; letter-spacing: -0.01em; }
+  .status-line {
+    font-size: 11.5px;
+    color: var(--muted);
+    font-family: var(--mono);
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--amber);
+    flex-shrink: 0;
+  }
+  .dot.ready { background: var(--green); }
+  .dot.error { background: var(--red); }
+  .controls {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  button, select {
+    font-family: inherit;
+    font-size: 12.5px;
+    color: var(--text);
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 6px 10px;
+    cursor: pointer;
+    transition: border-color 0.15s, background 0.15s;
+  }
+  button:hover, select:hover { border-color: #3b4459; background: var(--surface-2); }
+  button:disabled { opacity: 0.45; cursor: not-allowed; }
+  .toggle.active {
+    border-color: var(--accent);
+    background: var(--accent-dim);
+    color: #b7ceff;
+  }
+  .sys-drawer {
+    display: none;
+    padding: 10px 16px;
+    border-bottom: 1px solid var(--border);
+    background: var(--surface);
+  }
+  .sys-drawer.open { display: block; }
+  .sys-drawer label {
+    display: block;
+    font-size: 11.5px;
+    color: var(--muted);
+    margin-bottom: 6px;
+  }
+  .sys-drawer textarea {
+    width: 100%;
+    min-height: 54px;
+    background: var(--bg);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 8px 10px;
+    font-family: inherit;
+    font-size: 13px;
+    resize: vertical;
+  }
+  main {
+    flex: 1;
+    overflow-y: auto;
+    padding: 20px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 18px;
+  }
+  .empty {
+    margin: auto;
+    text-align: center;
+    max-width: 440px;
+    color: var(--muted);
+  }
+  .empty h2 {
+    color: var(--text);
+    font-size: 20px;
+    font-weight: 600;
+    margin-bottom: 8px;
+  }
+  .empty p { font-size: 13.5px; margin-bottom: 16px; }
+  .chips {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 8px;
+  }
+  .chip {
+    font-size: 12.5px;
+    padding: 7px 12px;
+    border-radius: 999px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    color: var(--text);
+  }
+  .msg {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    max-width: 100%;
+  }
+  .msg.user { align-items: flex-end; }
+  .msg.assistant { align-items: flex-start; }
+  .bubble {
+    padding: 11px 15px;
+    border-radius: var(--radius);
+    max-width: 100%;
+    word-wrap: break-word;
+    overflow-wrap: anywhere;
+  }
+  .msg.user .bubble {
+    background: var(--accent-dim);
+    border: 1px solid rgba(91, 140, 255, 0.3);
+    max-width: 85%;
+    white-space: pre-wrap;
+  }
+  .msg.assistant .bubble {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    width: 100%;
+  }
+  .think-box {
+    width: 100%;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    background: #11141c;
+    overflow: hidden;
+  }
+  .think-box summary {
+    padding: 7px 12px;
+    font-size: 12px;
+    color: var(--muted);
+    cursor: pointer;
+    user-select: none;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    list-style: none;
+  }
+  .think-box summary::-webkit-details-marker { display: none; }
+  .think-body {
+    padding: 0 12px 10px;
+    font-size: 13px;
+    color: #9ba5b8;
+    white-space: pre-wrap;
+    border-top: 1px solid rgba(255, 255, 255, 0.04);
+    padding-top: 8px;
+    max-height: 320px;
+    overflow-y: auto;
+  }
+  .pulse {
+    display: inline-block;
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--accent);
+    animation: pulse 1.1s ease-in-out infinite;
+  }
+  @keyframes pulse {
+    0%, 100% { opacity: 0.3; transform: scale(0.85); }
+    50% { opacity: 1; transform: scale(1.15); }
+  }
+  .meta {
+    font-size: 11.5px;
+    font-family: var(--mono);
+    color: var(--muted);
+    padding-left: 2px;
+  }
+  .error-banner {
+    background: rgba(242, 100, 100, 0.12);
+    border: 1px solid rgba(242, 100, 100, 0.35);
+    color: #ffb4b4;
+    padding: 9px 12px;
+    border-radius: 8px;
+    font-size: 13px;
+  }
+  /* Markdown styling inside assistant bubbles */
+  .md p { margin: 0 0 10px; }
+  .md p:last-child { margin-bottom: 0; }
+  .md h1, .md h2, .md h3 { margin: 14px 0 8px; font-weight: 650; line-height: 1.3; }
+  .md h1 { font-size: 18px; }
+  .md h2 { font-size: 16px; }
+  .md h3 { font-size: 14.5px; }
+  .md ul, .md ol { margin: 6px 0 10px 22px; }
+  .md li { margin-bottom: 4px; }
+  .md blockquote {
+    border-left: 3px solid var(--accent);
+    padding-left: 12px;
+    color: var(--muted);
+    margin: 8px 0;
+  }
+  .md code {
+    font-family: var(--mono);
+    font-size: 13px;
+    background: var(--code-bg);
+    padding: 2px 5px;
+    border-radius: 5px;
+  }
+  .code-wrap {
+    margin: 10px 0;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    overflow: hidden;
+    background: var(--code-bg);
+  }
+  .code-bar {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding: 5px 10px;
+    background: #141822;
+    border-bottom: 1px solid var(--border);
+    font-family: var(--mono);
+    font-size: 11.5px;
+    color: var(--muted);
+  }
+  .copy-btn {
+    padding: 2px 8px;
+    font-size: 11px;
+    border-radius: 5px;
+  }
+  .code-wrap pre {
+    padding: 12px;
+    overflow-x: auto;
+    font-family: var(--mono);
+    font-size: 13px;
+    line-height: 1.45;
+  }
+  .code-wrap pre code { background: none; padding: 0; }
+  footer {
+    padding: 12px 16px calc(12px + env(safe-area-inset-bottom));
+    border-top: 1px solid var(--border);
+    background: var(--bg);
+  }
+  .composer {
+    display: flex;
+    gap: 8px;
+    align-items: flex-end;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 8px 10px;
+  }
+  .composer:focus-within { border-color: var(--accent); }
+  .composer textarea {
+    flex: 1;
+    background: transparent;
+    border: none;
+    outline: none;
+    color: var(--text);
+    font-family: inherit;
+    font-size: 15px;
+    line-height: 1.45;
+    resize: none;
+    max-height: 180px;
+    min-height: 24px;
+    padding: 4px 2px;
+  }
+  .send-btn {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: #fff;
+    font-weight: 600;
+    padding: 7px 14px;
+    border-radius: 8px;
+    flex-shrink: 0;
+  }
+  .send-btn:hover { background: #4a7df5; border-color: #4a7df5; }
+  .send-btn.stop {
+    background: var(--red);
+    border-color: var(--red);
+  }
+  .send-btn.stop:hover { background: #d94c4c; border-color: #d94c4c; }
+  .foot-meta {
+    display: flex;
+    justify-content: space-between;
+    margin-top: 6px;
+    font-size: 11px;
+    color: var(--muted);
+    font-family: var(--mono);
+  }
+</style>
+</head>
+<body>
+<div class="app">
+  <header>
+    <div class="brand">
+      <div class="logo">Vx</div>
+      <div class="title-wrap">
+        <div class="title">Qwen4-35B-A3B · Vx</div>
+        <div class="status-line">
+          <span id="status-dot" class="dot"></span>
+          <span id="status-text">Connecting...</span>
+        </div>
+      </div>
+    </div>
+    <div class="controls">
+      <select id="effort" title="Qwen4 reasoning effort">
+        <option value="off" selected>Think: Off</option>
+        <option value="low">Think: Low</option>
+        <option value="high">Think: High</option>
+        <option value="xhigh">Think: XHigh</option>
+      </select>
+      <select id="max-tokens" title="Max tokens per reply">
+        <option value="0" selected>Unlimited</option>
+        <option value="2048">2048 tok</option>
+        <option value="4096">4096 tok</option>
+        <option value="8192">8192 tok</option>
+        <option value="16384">16384 tok</option>
+      </select>
+      <button id="sys-btn" title="Optional system prompt">System</button>
+      <button id="reset-btn" title="Reset KV + DeltaNet state">New chat</button>
+    </div>
+  </header>
+
+  <div id="sys-drawer" class="sys-drawer">
+    <label for="sys-input">Optional system prompt (changing this resets the live cache on next turn)</label>
+    <textarea id="sys-input" placeholder="e.g. Answer concisely."></textarea>
+  </div>
+
+  <main id="chat">
+    <div id="empty" class="empty">
+      <h2>Qwen4-35B-A3B on Vx</h2>
+      <p>Hybrid RTX 5070 + AVX-512 MoE offload with persistent DeltaNet &amp; KV state across turns.</p>
+      <div class="chips">
+        <button class="chip" data-q="Write a concise C++ function that reverses a UTF-8 string.">Reverse UTF-8 in C++</button>
+        <button class="chip" data-q="Explain how Gated DeltaNet differs from standard attention in 5 bullet points.">DeltaNet vs Attention</button>
+        <button class="chip" data-q="Write a lock-free SPSC ring buffer in Rust using AtomicUsize.">Rust SPSC Ring Buffer</button>
+      </div>
+    </div>
+  </main>
+
+  <footer>
+    <div class="composer">
+      <textarea id="input" rows="1" placeholder="Message Qwen4-35B-A3B..."></textarea>
+      <button id="send-btn" class="send-btn">Send</button>
+    </div>
+    <div class="foot-meta">
+      <span id="ctx-info">ctx: 0 / 32768</span>
+      <span>Enter to send · Shift+Enter for newline</span>
+    </div>
+  </footer>
+</div>
+
+<script>
+const chatEl = document.getElementById('chat');
+const emptyEl = document.getElementById('empty');
+const inputEl = document.getElementById('input');
+const sendBtn = document.getElementById('send-btn');
+const resetBtn = document.getElementById('reset-btn');
+const effortEl = document.getElementById('effort');
+const sysBtn = document.getElementById('sys-btn');
+const sysDrawer = document.getElementById('sys-drawer');
+const sysInput = document.getElementById('sys-input');
+const maxTokensEl = document.getElementById('max-tokens');
+const statusDot = document.getElementById('status-dot');
+const statusText = document.getElementById('status-text');
+const ctxInfo = document.getElementById('ctx-info');
+
+let history = [];
+let streaming = false;
+let stopRequested = false;
+let maxContext = 32768;
+
+function escapeHtml(s) {
+  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+function renderInline(s) {
+  let out = escapeHtml(s);
+  out = out.replace(/`([^`\n]+)`/g, '<code>$1</code>');
+  out = out.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+  out = out.replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<em>$2</em>');
+  return out;
+}
+
+function renderMarkdown(src) {
+  if (!src) return '';
+  const blocks = src.split(/(```[\s\S]*?```|```[\s\S]*$)/g);
+  let html = '';
+  for (const blk of blocks) {
+    if (!blk) continue;
+    if (blk.startsWith('```')) {
+      const closed = blk.length > 3 && blk.endsWith('```');
+      const inner = closed ? blk.slice(3, -3) : blk.slice(3);
+      const nl = inner.indexOf('\n');
+      const lang = nl === -1 ? '' : inner.slice(0, nl).trim();
+      const code = nl === -1 ? inner : inner.slice(nl + 1);
+      const encoded = encodeURIComponent(code);
+      html += `<div class="code-wrap"><div class="code-bar"><span>${escapeHtml(lang || 'code')}</span><button class="copy-btn" data-code="${encoded}">Copy</button></div><pre><code>${escapeHtml(code)}</code></pre></div>`;
+      continue;
+    }
+    const lines = blk.split('\n');
+    let inUl = false, inOl = false, para = [];
+    const flushPara = () => {
+      if (para.length) {
+        html += `<p>${para.map(renderInline).join('<br>')}</p>`;
+        para = [];
+      }
+    };
+    const closeLists = () => {
+      if (inUl) { html += '</ul>'; inUl = false; }
+      if (inOl) { html += '</ol>'; inOl = false; }
+    };
+    for (const line of lines) {
+      const h = line.match(/^(#{1,3})\s+(.*)$/);
+      if (h) {
+        flushPara(); closeLists();
+        const lvl = h[1].length;
+        html += `<h${lvl}>${renderInline(h[2])}</h${lvl}>`;
+      } else if (/^\s*[-*]\s+/.test(line)) {
+        flushPara();
+        if (inOl) { html += '</ol>'; inOl = false; }
+        if (!inUl) { html += '<ul>'; inUl = true; }
+        html += `<li>${renderInline(line.replace(/^\s*[-*]\s+/, ''))}</li>`;
+      } else if (/^\s*\d+\.\s+/.test(line)) {
+        flushPara();
+        if (inUl) { html += '</ul>'; inUl = false; }
+        if (!inOl) { html += '<ol>'; inOl = true; }
+        html += `<li>${renderInline(line.replace(/^\s*\d+\.\s+/, ''))}</li>`;
+      } else if (line.startsWith('> ')) {
+        flushPara(); closeLists();
+        html += `<blockquote>${renderInline(line.slice(2))}</blockquote>`;
+      } else if (line.trim() === '') {
+        flushPara(); closeLists();
+      } else {
+        closeLists();
+        para.push(line);
+      }
+    }
+    flushPara(); closeLists();
+  }
+  return html;
+}
+
+chatEl.addEventListener('click', (e) => {
+  const btn = e.target.closest('.copy-btn');
+  if (btn) {
+    navigator.clipboard.writeText(decodeURIComponent(btn.dataset.code)).then(() => {
+      btn.textContent = 'Copied';
+      setTimeout(() => btn.textContent = 'Copy', 1200);
+    });
+    return;
+  }
+  const chip = e.target.closest('.chip');
+  if (chip && !streaming) {
+    inputEl.value = chip.dataset.q;
+    sendMessage();
+  }
+});
+
+effortEl.addEventListener('change', () => {
+  const eff = effortEl.value;
+  const curMax = parseInt(maxTokensEl.value, 10);
+  if (eff !== 'off' && curMax > 0 && curMax < 4096) {
+    maxTokensEl.value = '4096';
+  }
+});
+
+sysBtn.addEventListener('click', () => {
+  sysDrawer.classList.toggle('open');
+  sysBtn.classList.toggle('active', sysDrawer.classList.contains('open'));
+});
+
+resetBtn.addEventListener('click', async () => {
+  if (streaming) return;
+  history = [];
+  chatEl.innerHTML = '';
+  chatEl.appendChild(emptyEl);
+  emptyEl.style.display = '';
+  ctxInfo.textContent = `ctx: 0 / ${maxContext}`;
+  try {
+    await fetch('/api/reset', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}' });
+  } catch {}
+  pollStatus();
+});
+
+inputEl.addEventListener('input', () => {
+  inputEl.style.height = 'auto';
+  inputEl.style.height = Math.min(inputEl.scrollHeight, 180) + 'px';
+});
+
+inputEl.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && !e.shiftKey) {
+    e.preventDefault();
+    sendMessage();
+  }
+});
+
+async function requestStop() {
+  if (!streaming || stopRequested) return;
+  stopRequested = true;
+  sendBtn.textContent = 'Stopping...';
+  sendBtn.disabled = true;
+  try {
+    await fetch('/api/stop', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}' });
+  } catch {}
+}
+
+sendBtn.addEventListener('click', () => {
+  if (streaming) {
+    requestStop();
+  } else {
+    sendMessage();
+  }
+});
+
+function scrollBottom() {
+  chatEl.scrollTop = chatEl.scrollHeight;
+}
+
+async function sendMessage() {
+  const text = inputEl.value.trim();
+  if (!text || streaming) return;
+  emptyEl.style.display = 'none';
+  inputEl.value = '';
+  inputEl.style.height = 'auto';
+  streaming = true;
+  stopRequested = false;
+  sendBtn.textContent = 'Stop';
+  sendBtn.classList.add('stop');
+  sendBtn.disabled = false;
+  resetBtn.disabled = true;
+
+  const userDiv = document.createElement('div');
+  userDiv.className = 'msg user';
+  const userBubble = document.createElement('div');
+  userBubble.className = 'bubble';
+  userBubble.textContent = text;
+  userDiv.appendChild(userBubble);
+  chatEl.appendChild(userDiv);
+
+  const asstDiv = document.createElement('div');
+  asstDiv.className = 'msg assistant';
+
+  const turnEffort = effortEl.value;
+  const turnThink = turnEffort !== 'off';
+  const reqMaxTokens = parseInt(maxTokensEl.value, 10);
+
+  let thinkBox = null, thinkBody = null, thinkLabel = null;
+  if (turnThink) {
+    thinkBox = document.createElement('details');
+    thinkBox.className = 'think-box';
+    thinkBox.open = true;
+    const sum = document.createElement('summary');
+    sum.innerHTML = '<span class="pulse"></span><span>Thinking...</span>';
+    thinkLabel = sum;
+    thinkBody = document.createElement('div');
+    thinkBody.className = 'think-body';
+    thinkBox.appendChild(sum);
+    thinkBox.appendChild(thinkBody);
+    asstDiv.appendChild(thinkBox);
+  }
+
+  const bubble = document.createElement('div');
+  bubble.className = 'bubble md';
+  bubble.innerHTML = '<span style="color:var(--muted)">...</span>';
+  asstDiv.appendChild(bubble);
+
+  const metaEl = document.createElement('div');
+  metaEl.className = 'meta';
+  asstDiv.appendChild(metaEl);
+
+  chatEl.appendChild(asstDiv);
+  scrollBottom();
+
+  let thinkAcc = '';
+  let deltaAcc = '';
+  let startedDelta = false;
+
+  try {
+    const res = await fetch('/api/chat', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        message: text,
+        history: history,
+        effort: turnEffort,
+        think: turnThink,
+        system: sysInput.value,
+        max_tokens: reqMaxTokens,
+      }),
+    });
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}: ${await res.text()}`);
+    }
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const parts = buffer.split('\n\n');
+      buffer = parts.pop();
+      for (const part of parts) {
+        for (const line of part.split('\n')) {
+          if (!line.startsWith('data: ')) continue;
+          const ev = JSON.parse(line.slice(6));
+          if (ev.type === 'think') {
+            thinkAcc += ev.text;
+            if (thinkBody) {
+              thinkBody.textContent = thinkAcc;
+              thinkBody.scrollTop = thinkBody.scrollHeight;
+            }
+          } else if (ev.type === 'delta') {
+            if (!startedDelta && thinkBox) {
+              startedDelta = true;
+              thinkLabel.innerHTML = '<span>Thought process</span>';
+              thinkBox.open = false;
+            }
+            deltaAcc += ev.text;
+            bubble.innerHTML = renderMarkdown(deltaAcc);
+            scrollBottom();
+          } else if (ev.type === 'done') {
+            const finish = ev.finish || 'eos';
+            if (thinkBox && !startedDelta) {
+              if (thinkAcc) {
+                if (finish === 'stop') {
+                  thinkLabel.innerHTML = '<span>Thought process (stopped)</span>';
+                  thinkBox.open = true;
+                  bubble.innerHTML = '<span style="color:var(--muted)">Generation stopped.</span>';
+                } else {
+                  const limitLabel = reqMaxTokens > 0 ? `${reqMaxTokens}-token` : `${maxContext}-token context`;
+                  thinkLabel.innerHTML = '<span>Thought process (hit limit before answer)</span>';
+                  thinkBox.open = true;
+                  bubble.innerHTML = `<span style="color:var(--amber)">Reached the ${limitLabel} limit while thinking. ${reqMaxTokens > 0 ? 'Switch to Unlimited or Think: Low / Off.' : 'Start a new chat or switch to Think: Low / Off.'}</span>`;
+                }
+              } else {
+                thinkLabel.innerHTML = '<span>Thought process</span>';
+                thinkBox.open = false;
+                bubble.innerHTML = finish === 'stop'
+                  ? '<span style="color:var(--muted)">Generation stopped.</span>'
+                  : renderMarkdown('(empty reply)');
+              }
+            } else if (!deltaAcc) {
+              bubble.innerHTML = finish === 'stop'
+                ? '<span style="color:var(--muted)">Generation stopped.</span>'
+                : renderMarkdown('(empty reply)');
+            }
+            history.push({ user: text, raw_reply: ev.raw_reply, effort: turnEffort, think: turnThink });
+            const st = ev.stats;
+            const finishTag = finish === 'stop' ? ' · stopped' : (finish === 'length' ? ' · limit reached' : '');
+            const mtpTag = (st.mtp_drafted > 0)
+              ? ` · MTP ${st.mtp_accepted}/${st.mtp_drafted} (${Math.round(100 * st.mtp_accepted / st.mtp_drafted)}%)`
+              : '';
+            metaEl.textContent =
+              `${st.tok_per_s} tok/s · ${st.generated} tok${finishTag}${mtpTag} · ${st.reused} cached / ${st.ran} ran (${st.prompt_ms} ms prefill)`;
+            ctxInfo.textContent = `ctx: ${st.reused + st.ran + st.generated} / ${maxContext}`;
+          } else if (ev.type === 'error') {
+            const err = document.createElement('div');
+            err.className = 'error-banner';
+            err.textContent = ev.message;
+            asstDiv.appendChild(err);
+          }
+        }
+      }
+    }
+  } catch (err) {
+    const errDiv = document.createElement('div');
+    errDiv.className = 'error-banner';
+    errDiv.textContent = String(err);
+    asstDiv.appendChild(errDiv);
+  } finally {
+    streaming = false;
+    stopRequested = false;
+    sendBtn.textContent = 'Send';
+    sendBtn.classList.remove('stop');
+    sendBtn.disabled = false;
+    resetBtn.disabled = false;
+    inputEl.focus();
+    scrollBottom();
+    pollStatus();
+  }
+}
+
+async function pollStatus() {
+  try {
+    const r = await fetch('/api/status');
+    const st = await r.json();
+    maxContext = st.context || 8192;
+    if (st.error) {
+      statusDot.className = 'dot error';
+      statusText.textContent = `Error: ${st.error}`;
+    } else if (st.ready) {
+      statusDot.className = 'dot ready';
+      const vram = st.vram_mib ? `${(st.vram_mib / 1024).toFixed(1)} GiB VRAM` : 'GPU ready';
+      const extras = [];
+      if (st.kv_q4) extras.push('Q4 KV');
+      if (st.mtp) extras.push(`MTP-${st.mtp}`);
+      const extraStr = extras.length ? ` · ${extras.join(' · ')}` : '';
+      statusText.textContent = `Ready · ${vram} · ${st.cpu_moe} CPU MoE · ${st.threads}T${extraStr}`;
+      if (!streaming && history.length === 0) {
+        ctxInfo.textContent = `ctx: ${st.cached_tokens} / ${maxContext}`;
+      }
+    } else {
+      statusDot.className = 'dot';
+      statusText.textContent = 'Loading Qwen4-35B-A3B & compiling kernels...';
+      setTimeout(pollStatus, 1500);
+    }
+  } catch {
+    statusDot.className = 'dot error';
+    statusText.textContent = 'Server unreachable';
+    setTimeout(pollStatus, 3000);
+  }
+}
+pollStatus();
+</script>
+</body>
+</html>

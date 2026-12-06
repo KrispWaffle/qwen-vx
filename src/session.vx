@@ -27,16 +27,21 @@ import std::fs;
 import std::libc;
 import std::time;
 import std::vec;
+import qwen::cpu_moe;
 import qwen::weights;
 import qwen::model;
+import qwen::mtp35;
+import qwen::mtp4;
+import qwen::qwen4;
+import qwen::prefill4;
 import qwen::prefill;
 import qwen::tokenizer;
 
 // Declared here, so that `write` is this one and not `core::ptr::write`.
 extern {
-  fn read(fd : i32, buf : *mut i8, n : i64) -> i64;
-  pkg fn write(fd : i32, buf : *const i8, n : i64) -> i64;
-  fn fwrite(ptr : *const i8, size : i64, count : i64, stream : *mut i8) -> i64;
+  fn read(fd: i32, buf: *mut i8, n: i64) -> i64;
+  pkg fn write(fd: i32, buf: *const i8, n: i64) -> i64;
+  fn fwrite(ptr: *const i8, size: i64, count: i64, stream: *mut i8) -> i64;
 }
 
 /// The bytes "VXQKV001" at the start of a cache file, read as one little-endian i64.
@@ -47,6 +52,8 @@ const CACHE_VERSION : i64 = 2;
 const CACHE_HEADER_WORDS : i64 = 16;
 /// The longest line of a request.
 const LINE_BYTES : i64 = 4096;
+/// Default MTP draft vocabulary cap when --mtp-vocab is omitted.
+const SESSION_MTP_VOCAB : i32 = 65536;
 
 struct Session {
   input : i32,
@@ -57,7 +64,7 @@ struct Session {
 }
 
 /// The size in bytes of the file at `path`.
-fn file_bytes(path : *const i8) -> i64 {
+fn file_bytes(path: *const i8) -> i64 {
   let fd : i32 = unsafe { open(path, 0) };
   assert(fd >= 0, "cannot open the weight file");
   let size : i64 = unsafe { lseek(fd, 0, 2) };
@@ -67,7 +74,7 @@ fn file_bytes(path : *const i8) -> i64 {
 
 /// Reads one line of the file `fd` into `line`, without its new line, and ends it with a NUL byte.
 /// Gives its length, or -1 at the end of the file.
-fn read_line(fd : i32, line : *mut i8) -> i64 {
+fn read_line(fd: i32, line: *mut i8) -> i64 {
   let mut n : i64 = 0;
   while true {
     let got = unsafe { read(fd, offset_mut(line, n), 1) };
@@ -88,7 +95,7 @@ fn read_line(fd : i32, line : *mut i8) -> i64 {
 }
 
 /// Reads exactly `n` bytes of the file `fd` into new memory.
-fn read_bytes(fd : i32, n : i64) -> *mut i8 {
+fn read_bytes(fd: i32, n: i64) -> *mut i8 {
   let buf : *mut i8 = unsafe { malloc((n + 1) as usize) };
   let mut done : i64 = 0;
   while done < n {
@@ -101,7 +108,7 @@ fn read_bytes(fd : i32, n : i64) -> *mut i8 {
 }
 
 /// Whether the C string `line` starts with the C string `word`.
-fn starts_with(line : *const i8, word : *const i8) -> bool {
+fn starts_with(line: *const i8, word: *const i8) -> bool {
   let mut i : i64 = 0;
   while unsafe { word[i] } != 0 as i8 {
     if unsafe { line[i] } != unsafe { word[i] } {
@@ -113,7 +120,7 @@ fn starts_with(line : *const i8, word : *const i8) -> bool {
 }
 
 /// The number that starts at line[at], and in `end` the index after it. Asserts that one is there.
-fn number_at(line : *const i8, at : i64, end : &mut i64) -> i64 {
+fn number_at(line: *const i8, at: i64, end: &mut i64) -> i64 {
   let mut i = at;
   let mut value : i64 = 0;
   let mut digits = 0;
@@ -128,7 +135,7 @@ fn number_at(line : *const i8, at : i64, end : &mut i64) -> i64 {
 }
 
 /// Writes `n` bytes at `bytes` to the file `fd`, all of them.
-fn out_bytes(fd : i32, bytes : *const i8, n : i64) -> void {
+fn out_bytes(fd: i32, bytes: *const i8, n: i64) -> void {
   let mut done : i64 = 0;
   while done < n {
     let wrote = unsafe { write(fd, offset(bytes, done), n - done) };
@@ -139,13 +146,13 @@ fn out_bytes(fd : i32, bytes : *const i8, n : i64) -> void {
 }
 
 /// Writes the C string `text` to the file `fd`.
-fn out_text(fd : i32, text : *const i8) -> void {
+fn out_text(fd: i32, text: *const i8) -> void {
   out_bytes(fd, text, unsafe { strlen(text) });
   return;
 }
 
 /// Writes `value` in decimal to the file `fd`.
-fn out_number(fd : i32, value : i64) -> void {
+fn out_number(fd: i32, value: i64) -> void {
   let digits : *mut i8 = unsafe { malloc(24 as usize) };
   let mut v = value;
   let mut n : i64 = 0;
@@ -164,20 +171,20 @@ fn out_number(fd : i32, value : i64) -> void {
 }
 
 /// Writes the bytes of token `id` to the file `fd`.
-fn out_token(fd : i32, t : &Tokenizer, id : i32) -> void {
+fn out_token(fd: i32, t: &Tokenizer, id: i32) -> void {
   let first = unsafe { t.token_starts[id] } as i64;
   out_bytes(fd, offset(t.token_bytes as *const i8, first), token_length(t, id));
   return;
 }
 
 /// Writes the NUL byte that ends the text of a reply. Its last line follows.
-fn end_reply(fd : i32) -> void {
+fn end_reply(fd: i32) -> void {
   out_bytes(fd, "", 1);
   return;
 }
 
 /// The length of the longest common prefix of `a` and `b`.
-fn common_prefix(a : &Vec<i32>, b : &Vec<i32>) -> i32 {
+fn common_prefix(a: &Vec<i32>, b: &Vec<i32>) -> i32 {
   let mut n = 0;
   while n < a.len() && n < b.len() && a[n] == b[n] {
     n = n + 1;
@@ -186,18 +193,27 @@ fn common_prefix(a : &Vec<i32>, b : &Vec<i32>) -> i32 {
 }
 
 /// The microseconds since `start`.
-fn micros(start : &Instant) -> i64 {
+fn micros(start: &Instant) -> i64 {
   return (start.elapsed().as_secs_f32() * 1000000.0) as i64;
 }
 
-fn read_first(t : &Tensor<i32, [?], Memory::HBM>) -> i32 {
+fn read_first(t: &Tensor<i32, [?], Memory::HBM>) -> i32 {
   let h = transfer(t, Memory::CPU_DRAM);
   return h[0];
 }
 
 /// generate STEPS BYTES: runs the part of the prompt that the KV cache does not hold, and
 /// generates up to `steps` tokens.
-fn generate(w : &Weights, s : &mut State, p : &mut Prefill, t : &Tokenizer, session : &mut Session, steps : i32, text : *const i8, length : i64) -> void {
+fn generate(
+  w: &Weights,
+  s: &mut State,
+  p: &mut Prefill,
+  t: &Tokenizer,
+  session: &mut Session,
+  steps: i32,
+  text: *const i8,
+  length: i64
+) -> void {
   let start = Instant::now();
   let ids = encode(t, text, length);
   let count = ids.len();
@@ -270,7 +286,7 @@ fn generate(w : &Weights, s : &mut State, p : &mut Prefill, t : &Tokenizer, sess
 }
 
 /// The header of a cache file: what the cache fits, so that a file fits only its model.
-fn cache_header(w : &Weights, session : &Session, n : i64) -> Vec<i64> {
+fn cache_header(w: &Weights, session: &Session, n: i64) -> Vec<i64> {
   let c = &w.config;
   let mut h = Vec<i64>::new();
   h.push(CACHE_MAGIC);
@@ -291,7 +307,13 @@ fn cache_header(w : &Weights, session : &Session, n : i64) -> Vec<i64> {
 }
 
 /// Writes the first n rows of a cache tensor [max_seq, kv_heads, head_dim] to `f`.
-fn write_rows(f : *mut i8, cache : &Tensor<f16, [?, ?, ?], Memory::HBM>, n : i32, kv_heads : i32, head_dim : i32) -> void {
+fn write_rows(
+  f: *mut i8,
+  cache: &Tensor<f16, [?, ?, ?], Memory::HBM>,
+  n: i32,
+  kv_heads: i32,
+  head_dim: i32
+) -> void {
   let h = transfer(cache, Memory::CPU_DRAM);
   let count = (n as i64) * (kv_heads as i64) * (head_dim as i64);
   let buf : *mut i8 = unsafe { malloc((count * 2) as usize) };
@@ -312,7 +334,7 @@ fn write_rows(f : *mut i8, cache : &Tensor<f16, [?, ?, ?], Memory::HBM>, n : i32
 }
 
 /// save PATH: the header, the tokens, and the rows of K and then V of each layer.
-fn save_cache(w : &Weights, s : &State, session : &Session, path : *const i8) -> void {
+fn save_cache(w: &Weights, s: &State, session: &Session, path: *const i8) -> void {
   let c = &w.config;
   let n = session.tokens.len();
   let f = unsafe { fopen(path, "wb") };
@@ -355,7 +377,13 @@ fn save_cache(w : &Weights, s : &State, session : &Session, path : *const i8) ->
 }
 
 /// A cache tensor [max_seq, kv_heads, head_dim] with the n rows at `values` and zeros after them.
-fn read_rows(values : *mut f16, n : i32, max_seq : i32, kv_heads : i32, head_dim : i32) -> Tensor<f16, [?, ?, ?], Memory::HBM> {
+fn read_rows(
+  values: *mut f16,
+  n: i32,
+  max_seq: i32,
+  kv_heads: i32,
+  head_dim: i32
+) -> Tensor<f16, [?, ?, ?], Memory::HBM> {
   let mut h = Tensor<f16>([max_seq, kv_heads, head_dim]);
   let mut i : i64 = 0;
   for r in 0..n {
@@ -370,7 +398,7 @@ fn read_rows(values : *mut f16, n : i32, max_seq : i32, kv_heads : i32, head_dim
 }
 
 /// load PATH: reads a file of `save_cache` into the KV cache, if it fits this model.
-fn load_cache(w : &Weights, s : &mut State, session : &mut Session, path : *const i8) -> void {
+fn load_cache(w: &Weights, s: &mut State, session: &mut Session, path: *const i8) -> void {
   let c = &w.config;
   let file = read_text_file(path);
   let words : *mut i64 = file.bytes;
@@ -416,8 +444,642 @@ fn load_cache(w : &Weights, s : &mut State, session : &mut Session, path : *cons
   return;
 }
 
+/// Returns true when `stop_file` is non-empty and exists on disk, allowing a caller to abort
+/// generation cleanly between tokens without killing the session.
+fn stop_requested(stop_file: *const i8) -> bool {
+  if unsafe { stop_file[0] } == 0 as i8 {
+    return false;
+  }
+  let fd : i32 = unsafe { open(stop_file, 0) };
+  if fd >= 0 {
+    unsafe { close(fd); }
+    return true;
+  }
+  return false;
+}
+
+/// generate STEPS BYTES for a Qwen4 (arch 2) session. Reuses the live DeltaNet/KV/PLE state when
+/// the new prompt strictly extends `session.tokens`, and resets state in place otherwise.
+/// When `steps` exceeds the remaining context window, clamps generation to `s.max_seq - count`.
+fn generate_qwen4(
+  w: &Qwen4Weights,
+  s: &mut Qwen4State,
+  pool: &CpuMoePool,
+  t: &Tokenizer,
+  session: &mut Session,
+  stop_file: *const i8,
+  has_cpu_moe: bool,
+  steps: i32,
+  text: *const i8,
+  length: i64
+) -> void {
+  let start = Instant::now();
+  let ids = encode(t, text, length);
+  let count = ids.len();
+  if count == 0 || (steps == 0 && count > s.max_seq) || (steps > 0 && count >= s.max_seq) {
+    end_reply(session.output);
+    out_text(session.output, "error the prompt has ");
+    out_number(session.output, count as i64);
+    out_text(session.output, " tokens, which does not fit in the context of ");
+    out_number(session.output, s.max_seq as i64);
+    out_text(session.output, "\n");
+    return;
+  }
+  let remaining = s.max_seq - count;
+  let eff_steps = if steps > remaining { remaining } else { steps };
+  let mut reused = common_prefix(&session.tokens, &ids);
+  // DeltaNet and PLE are recurrent states that only advance forward, so any divergence from the
+  // existing token history (or re-predicting the exact same prompt) resets state to position 0.
+  if reused < session.tokens.len() || (eff_steps > 0 && reused == count) {
+    reset_qwen4_state(&w.config, s);
+    reused = 0;
+  }
+  let mut stopped = false;
+  let mut i = reused;
+  let todo = count - reused;
+  if todo >= 16 && !pf4_disabled() && !stop_requested(stop_file) {
+    let mut p = new_prefill4(&w.config, prefill4_chunk(todo), pool.num_workers, has_cpu_moe);
+    prefill_qwen4_range(w, s, pool, &mut p, &ids, reused);
+    free_prefill4(&p);
+    i = count;
+  } else {
+    while i < count {
+      if stop_requested(stop_file) {
+        stopped = true;
+        break;
+      }
+      run_qwen4_token_with_pool(w, s, pool, ids[i], i);
+      i = i + 1;
+    }
+  }
+  if stopped {
+    let mut partial = Vec<i32>::new();
+    for k in 0..i {
+      partial.push(ids[k]);
+    }
+    session.tokens = partial;
+  } else {
+    session.tokens = ids;
+  }
+  let mut next = transfer(Tensor<i32>([1]), Memory::HBM);
+  let mut generated = 0;
+  let mut prompt_us : i64 = 0;
+  let mut decode_us : i64 = 0;
+  // 0 = eos, 1 = length, 2 = stop
+  let mut finish_code = 0;
+  if stopped {
+    prompt_us = micros(&start);
+    finish_code = 2;
+  } else if eff_steps > 0 {
+    predict_qwen4(w, s, &mut next);
+    let mut token = read_first(&next);
+    prompt_us = micros(&start);
+    let decode = Instant::now();
+    let mut step = 0;
+    while step < eff_steps && !is_special(t, token) && token != w.config.eos_token_id {
+      out_token(session.output, t, token);
+      generated = generated + 1;
+      step = step + 1;
+      if stop_requested(stop_file) {
+        stopped = true;
+        break;
+      }
+      if step < eff_steps {
+        run_qwen4_token_with_pool(w, s, pool, token, session.tokens.len());
+        session.tokens.push(token);
+        predict_qwen4(w, s, &mut next);
+        token = read_first(&next);
+      }
+    }
+    decode_us = micros(&decode);
+    if stopped {
+      finish_code = 2;
+    } else if step >= eff_steps && !is_special(t, token) && token != w.config.eos_token_id {
+      finish_code = 1;
+    }
+  } else {
+    prompt_us = micros(&start);
+  }
+  let mut per_token_us : i64 = 0;
+  if generated > 1 {
+    per_token_us = decode_us / (generated - 1) as i64;
+  }
+  let o = session.output;
+  end_reply(o);
+  out_text(o, "done prompt=");
+  out_number(o, count as i64);
+  out_text(o, " reused=");
+  out_number(o, reused as i64);
+  out_text(o, " ran=");
+  out_number(o, (i - reused) as i64);
+  out_text(o, " generated=");
+  out_number(o, generated as i64);
+  out_text(o, " prompt_us=");
+  out_number(o, prompt_us);
+  out_text(o, " us_per_token=");
+  out_number(o, per_token_us);
+  if finish_code == 2 {
+    out_text(o, " finish=stop\n");
+  } else if finish_code == 1 {
+    out_text(o, " finish=length\n");
+  } else {
+    out_text(o, " finish=eos\n");
+  }
+  return;
+}
+
+/// generate STEPS BYTES for a Qwen4 session with MTP speculative decoding.
+/// Maintains the multi-turn invariant at every exit (eos, length, stop):
+///   - Main model `s` has committed `session.tokens[0 .. L - 1]` and `s.res_hc == res_hc[L - 1]`.
+///   - MTP state `m` has committed rows `0 .. L - 2` (pairing `res_hc[p]` with `tokens[p + 1]`).
+fn generate_qwen4_mtp(
+  w: &Qwen4Weights,
+  mtp_w: &Qwen4MtpWeights,
+  s: &mut Qwen4State,
+  m: &mut Mtp4State,
+  r: &mut Round4,
+  pool: &CpuMoePool,
+  t: &Tokenizer,
+  session: &mut Session,
+  stop_file: *const i8,
+  has_cpu_moe: bool,
+  mtp: i32,
+  mtp_long: i32,
+  mtp_share: f64,
+  vocab: i32,
+  steps: i32,
+  text: *const i8,
+  length: i64
+) -> void {
+  let start = Instant::now();
+  let ids = encode(t, text, length);
+  let count = ids.len();
+  if count == 0 || (steps == 0 && count > s.max_seq) || (steps > 0 && count >= s.max_seq) {
+    end_reply(session.output);
+    out_text(session.output, "error the prompt has ");
+    out_number(session.output, count as i64);
+    out_text(session.output, " tokens, which does not fit in the context of ");
+    out_number(session.output, s.max_seq as i64);
+    out_text(session.output, "\n");
+    return;
+  }
+  let hc_dim = w.config.hc_count * w.config.hidden_size;
+  let remaining = s.max_seq - count;
+  let eff_steps = if steps > remaining { remaining } else { steps };
+  let mut reused = common_prefix(&session.tokens, &ids);
+  if reused < session.tokens.len() || (eff_steps > 0 && reused == count) {
+    reset_qwen4_state(&w.config, s);
+    reset_mtp4_state(&w.config, m);
+    reused = 0;
+  }
+  let mut stopped = false;
+  let mut i = reused;
+  let todo = count - reused;
+  if todo >= 16 && !pf4_disabled() && !stop_requested(stop_file) {
+    if reused > 0 {
+      copy_f32(&mut m.h, &s.res_hc, hc_dim);
+      let _u = mtp4_step(w, mtp_w, s, m, pool, ids[reused], reused - 1, false, vocab);
+    }
+    let mut p = new_prefill4(&w.config, prefill4_chunk(todo), pool.num_workers, has_cpu_moe);
+    prefill_qwen4_range_mtp(w, mtp_w, s, m, pool, &mut p, &ids, reused);
+    free_prefill4(&p);
+    i = count;
+  } else {
+    if reused > 0 && todo > 0 {
+      copy_f32(&mut m.h, &s.res_hc, hc_dim);
+    }
+    while i < count {
+      if stop_requested(stop_file) {
+        stopped = true;
+        break;
+      }
+      if i > 0 {
+        let _u = mtp4_step(w, mtp_w, s, m, pool, ids[i], i - 1, false, vocab);
+      }
+      run_qwen4_token_with_pool(w, s, pool, ids[i], i);
+      copy_f32(&mut m.h, &s.res_hc, hc_dim);
+      i = i + 1;
+    }
+  }
+  if stopped {
+    let mut partial = Vec<i32>::new();
+    for k in 0..i {
+      partial.push(ids[k]);
+    }
+    session.tokens = partial;
+  } else {
+    session.tokens = ids;
+  }
+  let mut next = transfer(Tensor<i32>([1]), Memory::HBM);
+  let mut generated = 0;
+  let mut drafted = 0;
+  let mut accepted = 0;
+  let mut prompt_us : i64 = 0;
+  let mut decode_us : i64 = 0;
+  // 0 = eos, 1 = length, 2 = stop
+  let mut finish_code = 0;
+  if stopped {
+    prompt_us = micros(&start);
+    finish_code = 2;
+  } else if eff_steps > 0 {
+    predict_qwen4(w, s, &mut next);
+    let mut token = read_first(&next);
+    prompt_us = micros(&start);
+    let decode = Instant::now();
+    let mut step = 0;
+    let mut pos = session.tokens.len();
+    let mut going = true;
+    if is_special(t, token) || token == w.config.eos_token_id {
+      going = false;
+    } else {
+      out_token(session.output, t, token);
+      generated = generated + 1;
+      step = step + 1;
+      if stop_requested(stop_file) {
+        stopped = true;
+      }
+      let mut has_first_draft = false;
+      let mut next_d1 = 0;
+      let mut ema : f64 = 0.0;
+      while going && !stopped && step < eff_steps {
+        let room = eff_steps - step;
+        let want = if mtp_long > mtp && ema >= mtp_share { mtp_long } else { mtp };
+        let k = i32::min(want, room - 1);
+        if k <= 0 {
+          if !has_first_draft {
+            copy_f32(&mut m.h, &s.res_hc, hc_dim);
+            let _u = mtp4_step(w, mtp_w, s, m, pool, token, pos - 1, false, vocab);
+          }
+          run_qwen4_token_with_pool(w, s, pool, token, pos);
+          session.tokens.push(token);
+          pos = pos + 1;
+          predict_qwen4(w, s, &mut next);
+          token = read_first(&next);
+          if is_special(t, token) || token == w.config.eos_token_id {
+            going = false;
+          } else {
+            out_token(session.output, t, token);
+            generated = generated + 1;
+            step = step + 1;
+            has_first_draft = false;
+            if stop_requested(stop_file) {
+              stopped = true;
+            }
+          }
+        } else {
+          if !has_first_draft {
+            copy_f32(&mut m.h, &s.res_hc, hc_dim);
+            next_d1 = mtp4_step(w, mtp_w, s, m, pool, token, pos - 1, true, vocab);
+          }
+          let mut draft = Vec<i32>::new();
+          draft.push(next_d1);
+          if k > 1 {
+            mtp4_backup_idx_tail(m, w.config.indexer_compress_ratio);
+            for dj_i in 1..k {
+              let dj = mtp4_step(w, mtp_w, s, m, pool, draft[dj_i - 1], pos - 1 + dj_i, true, vocab);
+              draft.push(dj);
+            }
+          }
+          let mut inputs = Vec<i32>::new();
+          inputs.push(token);
+          for di in 0..k {
+            inputs.push(draft[di]);
+          }
+          run_round4(w, s, r, pool, &inputs, pos, k + 1);
+          let choice = transfer(&r.next, Memory::CPU_DRAM);
+          drafted = drafted + k;
+          let mut j = 0;
+          let mut more = true;
+          let mut hit_eos = false;
+          while more {
+            let c_tok = choice[j];
+            if is_special(t, c_tok) || c_tok == w.config.eos_token_id {
+              hit_eos = true;
+              more = false;
+            } else {
+              out_token(session.output, t, c_tok);
+              generated = generated + 1;
+              step = step + 1;
+              token = c_tok;
+              if j < k && draft[j] == c_tok {
+                accepted = accepted + 1;
+                ema = ema * 0.9 + 0.1;
+                j = j + 1;
+              } else {
+                if j < k {
+                  ema = ema * 0.9;
+                }
+                more = false;
+              }
+            }
+          }
+          let committed = j + 1;
+          commit_round4(w, s, r, committed, pos);
+          pf_take_row(&mut s.res_hc, &r.res_hc, committed - 1, hc_dim);
+          for ci in 0..committed {
+            session.tokens.push(inputs[ci]);
+          }
+          if k > 1 {
+            mtp4_restore_idx_tail(m, w.config.indexer_compress_ratio);
+          }
+          if hit_eos {
+            going = false;
+          } else if stop_requested(stop_file) {
+            stopped = true;
+          }
+          if going && !stopped && step < eff_steps {
+            let mut mtp_toks = Vec<i32>::new();
+            for ci in 0..committed {
+              mtp_toks.push(choice[ci]);
+            }
+            next_d1 = mtp4_rows(w, mtp_w, s, r, m, pool, &mtp_toks, pos, committed, vocab);
+            has_first_draft = true;
+          } else {
+            for ci in 0..(committed - 1) {
+              pf_take_row(&mut m.h, &r.res_hc, ci, hc_dim);
+              let _u = mtp4_step(w, mtp_w, s, m, pool, inputs[ci + 1], pos + ci, false, vocab);
+            }
+          }
+          pos = pos + committed;
+        }
+      }
+    }
+    decode_us = micros(&decode);
+    if stopped {
+      finish_code = 2;
+    } else if step >= eff_steps && going {
+      finish_code = 1;
+    }
+  } else {
+    prompt_us = micros(&start);
+  }
+  let mut per_token_us : i64 = 0;
+  if generated > 1 {
+    per_token_us = decode_us / (generated - 1) as i64;
+  }
+  let o = session.output;
+  end_reply(o);
+  out_text(o, "done prompt=");
+  out_number(o, count as i64);
+  out_text(o, " reused=");
+  out_number(o, reused as i64);
+  out_text(o, " ran=");
+  out_number(o, (i - reused) as i64);
+  out_text(o, " generated=");
+  out_number(o, generated as i64);
+  out_text(o, " prompt_us=");
+  out_number(o, prompt_us);
+  out_text(o, " us_per_token=");
+  out_number(o, per_token_us);
+  if finish_code == 2 {
+    out_text(o, " finish=stop");
+  } else if finish_code == 1 {
+    out_text(o, " finish=length");
+  } else {
+    out_text(o, " finish=eos");
+  }
+  out_text(o, " accepted=");
+  out_number(o, accepted as i64);
+  out_text(o, " drafted=");
+  out_number(o, drafted as i64);
+  out_text(o, "\n");
+  return;
+}
+
+fn serve_qwen4_session(
+  w: &Qwen4Weights,
+  s: &mut Qwen4State,
+  pool: &CpuMoePool,
+  t: &Tokenizer,
+  session: &mut Session,
+  requests: *const i8,
+  replies: *const i8,
+  stop_file: *const i8,
+  has_cpu_moe: bool,
+  context: i32
+) -> void {
+  // Warm up all CUDA PTX kernels and CPU worker threads before signalling ready.
+  run_qwen4_token_with_pool(w, s, pool, 0, 0);
+  let mut next = transfer(Tensor<i32>([1]), Memory::HBM);
+  predict_qwen4(w, s, &mut next);
+  let first = read_first(&next);
+  assert(first >= 0, "the warm-up gave no token");
+  reset_qwen4_state(&w.config, s);
+
+  session.output = unsafe { open(replies, 1) };
+  assert(session.output >= 0, "cannot open the file of replies");
+  out_text(session.output, "ready context=");
+  out_number(session.output, context as i64);
+  out_text(session.output, "\n");
+  session.input = unsafe { open(requests, 0) };
+  assert(session.input >= 0, "cannot open the file of requests");
+  while true {
+    let n = read_line(session.input, session.line);
+    if n < 0 {
+      break;
+    }
+    let line = session.line;
+    if starts_with(line, "generate ") {
+      let mut end : i64 = 0;
+      let steps = number_at(line, 9, &mut end);
+      let bytes = number_at(line, end + 1, &mut end);
+      let text = read_bytes(session.input, bytes);
+      generate_qwen4(w, s, pool, t, session, stop_file, has_cpu_moe, steps as i32, text, bytes);
+      unsafe { free(text); }
+    } else if starts_with(line, "reset") {
+      reset_qwen4_state(&w.config, s);
+      session.tokens = Vec<i32>::new();
+      end_reply(session.output);
+      out_text(session.output, "ok tokens=0\n");
+    } else if n > 0 {
+      end_reply(session.output);
+      out_text(session.output, "error unknown request: ");
+      out_text(session.output, line);
+      out_text(session.output, "\n");
+    }
+  }
+  unsafe { close(session.input); }
+  unsafe { close(session.output); }
+  return;
+}
+
+fn serve_qwen4_session_mtp(
+  w: &Qwen4Weights,
+  mtp_w: &Qwen4MtpWeights,
+  s: &mut Qwen4State,
+  m: &mut Mtp4State,
+  pool: &CpuMoePool,
+  t: &Tokenizer,
+  session: &mut Session,
+  requests: *const i8,
+  replies: *const i8,
+  stop_file: *const i8,
+  has_cpu_moe: bool,
+  context: i32,
+  mtp: i32,
+  mtp_long: i32,
+  mtp_share: f64,
+  vocab: i32
+) -> void {
+  assert(mtp >= 1 && mtp < ROUND4_MAX, "--mtp for Qwen4 must be 1 to ROUND4_MAX - 1");
+  assert(mtp_long == 0 || (mtp_long >= mtp && mtp_long < ROUND4_MAX), "--mtp long must be k_max to ROUND4_MAX - 1");
+  let mut r = new_round4(&w.config, pool.num_workers, has_cpu_moe);
+  // Warm up single-token, MTP, and small-N CUDA graphs before signalling ready.
+  run_qwen4_token_with_pool(w, s, pool, 0, 0);
+  let mut next = transfer(Tensor<i32>([1]), Memory::HBM);
+  predict_qwen4(w, s, &mut next);
+  let first = read_first(&next);
+  assert(first >= 0, "the warm-up gave no token");
+  if context >= 6 {
+    let hc_dim = w.config.hc_count * w.config.hidden_size;
+    copy_f32(&mut m.h, &s.res_hc, hc_dim);
+    let d1 = mtp4_step(w, mtp_w, s, m, pool, first, 0, true, vocab);
+    let warm_n = mtp + 1;
+    let mut warm_in = Vec<i32>::new();
+    warm_in.push(first);
+    for wi in 0..mtp {
+      warm_in.push(d1);
+    }
+    run_round4(w, s, &mut r, pool, &warm_in, 1, warm_n);
+    commit_round4(w, s, &r, 2, 1);
+    let mut warm_out = Vec<i32>::new();
+    warm_out.push(d1);
+    warm_out.push(0);
+    let _w2 = mtp4_rows(w, mtp_w, s, &mut r, m, pool, &warm_out, 1, 2, vocab);
+    if context >= 3 + warm_n {
+      run_round4(w, s, &mut r, pool, &warm_in, 3, warm_n);
+    }
+    reset_mtp4_state(&w.config, m);
+  }
+  reset_qwen4_state(&w.config, s);
+
+  session.output = unsafe { open(replies, 1) };
+  assert(session.output >= 0, "cannot open the file of replies");
+  out_text(session.output, "ready context=");
+  out_number(session.output, context as i64);
+  out_text(session.output, "\n");
+  session.input = unsafe { open(requests, 0) };
+  assert(session.input >= 0, "cannot open the file of requests");
+  while true {
+    let n = read_line(session.input, session.line);
+    if n < 0 {
+      break;
+    }
+    let line = session.line;
+    if starts_with(line, "generate ") {
+      let mut end : i64 = 0;
+      let steps = number_at(line, 9, &mut end);
+      let bytes = number_at(line, end + 1, &mut end);
+      let text = read_bytes(session.input, bytes);
+      generate_qwen4_mtp(w, mtp_w, s, m, &mut r, pool, t, session, stop_file, has_cpu_moe, mtp, mtp_long, mtp_share, vocab, steps as i32, text, bytes);
+      unsafe { free(text); }
+    } else if starts_with(line, "reset") {
+      reset_qwen4_state(&w.config, s);
+      reset_mtp4_state(&w.config, m);
+      session.tokens = Vec<i32>::new();
+      end_reply(session.output);
+      out_text(session.output, "ok tokens=0\n");
+    } else if n > 0 {
+      end_reply(session.output);
+      out_text(session.output, "error unknown request: ");
+      out_text(session.output, line);
+      out_text(session.output, "\n");
+    }
+  }
+  unsafe { close(session.input); }
+  unsafe { close(session.output); }
+  free_round4(&r);
+  return;
+}
+
+fn run_qwen4_session(
+  weights_path: *const i8,
+  mtp_path: *const i8,
+  has_mtp_weights: bool,
+  mtp: i32,
+  mtp_long: i32,
+  mtp_share: f64,
+  mtp_vocab: i32,
+  tokenizer_path: *const i8,
+  requests: *const i8,
+  replies: *const i8,
+  stop_file: *const i8,
+  context: i32,
+  cpu_moe: i32,
+  threads: i32,
+  kv_q4: bool
+) -> i32 {
+  let t = load_tokenizer(tokenizer_path);
+  let w = load_qwen4_weights_offload(weights_path, cpu_moe);
+  assert(context > 0 && context <= w.config.max_positions, "--context must be between 1 and the max_positions of the model");
+  let use_mtp = has_mtp_weights && mtp > 0;
+  let mtp_w = if use_mtp {
+    load_qwen4_mtp_weights(mtp_path, &w.config, cpu_moe > 0)
+  } else {
+    empty_qwen4_mtp_weights()
+  };
+  let mut s = new_qwen4_state_kv(&w.config, context, kv_q4);
+  let mut m = if use_mtp {
+    new_mtp4_state(&w.config, context, kv_q4)
+  } else {
+    new_mtp4_state_none()
+  };
+  let vocab = if mtp_vocab > 0 { mtp_vocab } else { i32::min(SESSION_MTP_VOCAB, w.config.vocab_size) };
+  let mut session = Session {
+    input: -1,
+    output: -1,
+    tokens: Vec<i32>::new(),
+    weights_bytes: file_bytes(weights_path),
+    line: unsafe { malloc(LINE_BYTES as usize) },
+  };
+  let workers = if cpu_moe > 0 { i32::min(threads, w.config.experts_per_token) } else { 1 };
+  let pool = new_cpu_moe_pool(workers, w.config.experts_per_token, w.config.hidden_size, w.config.moe_intermediate_size, &s.e4m3_lut);
+  if workers > 1 {
+    tasks {
+      for wid in 1..workers {
+        spawn {
+          cpu_moe_worker_loop(&pool, wid);
+        };
+      }
+      if use_mtp {
+        serve_qwen4_session_mtp(&w, &mtp_w, &mut s, &mut m, &pool, &t, &mut session, requests, replies, stop_file, cpu_moe > 0, context, mtp, mtp_long, mtp_share, vocab);
+      } else {
+        serve_qwen4_session(&w, &mut s, &pool, &t, &mut session, requests, replies, stop_file, cpu_moe > 0, context);
+      }
+      cpu_moe_shutdown(&pool);
+    };
+  } else {
+    if use_mtp {
+      serve_qwen4_session_mtp(&w, &mtp_w, &mut s, &mut m, &pool, &t, &mut session, requests, replies, stop_file, cpu_moe > 0, context, mtp, mtp_long, mtp_share, vocab);
+    } else {
+      serve_qwen4_session(&w, &mut s, &pool, &t, &mut session, requests, replies, stop_file, cpu_moe > 0, context);
+    }
+  }
+  free_cpu_moe_pool(&pool);
+  return 0;
+}
+
 /// Answers the requests of the file at `requests` until it ends.
-pub fn run_session(weights_path : *const i8, tokenizer_path : *const i8, requests : *const i8, replies : *const i8, context : i32) -> i32 {
+pub fn run_session(
+  weights_path: *const i8,
+  mtp_path: *const i8,
+  has_mtp_weights: bool,
+  mtp: i32,
+  mtp_long: i32,
+  mtp_share: f64,
+  mtp_vocab: i32,
+  tokenizer_path: *const i8,
+  requests: *const i8,
+  replies: *const i8,
+  stop_file: *const i8,
+  context: i32,
+  cpu_moe: i32,
+  threads: i32,
+  kv_q4: bool
+) -> i32 {
+  if weight_file_arch(weights_path) == ARCH_QWEN4 {
+    return run_qwen4_session(weights_path, mtp_path, has_mtp_weights, mtp, mtp_long, mtp_share, mtp_vocab, tokenizer_path, requests, replies, stop_file, context, cpu_moe, threads, kv_q4);
+  }
   let t = load_tokenizer(tokenizer_path);
   let w = load_weights(weights_path);
   assert(context > 0 && context <= w.config.max_positions, "--context must be between 1 and the max_positions of the model");

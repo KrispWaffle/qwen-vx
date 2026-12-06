@@ -314,7 +314,17 @@ def ple_layer(model, prefix, res_hc, tokens, cache):
             for g in range(heads_per):
                 h = (n - 2) * heads_per + g
                 row = (mixed % int(head_vocabs[h])) + int(head_offsets[h])
-                if ngram_dtype == "f8e4m3":
+                if ngram_dtype == "q4_block":
+                    raw_row = ngram_arr[row].reshape(-1, 18)
+                    sc = raw_row[:, :2].copy().view(np.float16).astype(np.float32) * ngram_scale
+                    qbytes = raw_row[:, 2:]
+                    lo = ((qbytes & 0x0F).astype(np.int32) - 8).astype(np.float32) * sc
+                    hi = ((qbytes >> 4).astype(np.int32) - 8).astype(np.float32) * sc
+                    vec = np.empty((raw_row.shape[0], 32), dtype=np.float32)
+                    vec[:, 0::2] = lo
+                    vec[:, 1::2] = hi
+                    vec = vec.reshape(-1)
+                elif ngram_dtype == "f8e4m3":
                     vec = qwen_weights.E4M3[ngram_arr[row]] * ngram_scale
                 else:
                     vec = qwen_weights.bf16_to_f32(ngram_arr[row]) * ngram_scale
